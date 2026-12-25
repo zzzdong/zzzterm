@@ -1,0 +1,1566 @@
+//! `MainWindow` chrome: TopBar, Sidebar, TabBar, TerminalBody, SftpPanel, StatusBar.
+
+use anomaly_rune_ui::{
+    ActionMenu, Button, ButtonSize, ButtonTone, Callout, EmptyState, MenuEntry, MenuItem, Paint,
+    Tone,
+};
+use rune::{
+    Color, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextStyle, Tx, col, el, grid,
+    icon, row, text,
+};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextInput};
+use rune_theme_opencode::icons;
+
+use crate::model::{
+    AppState, ConnectionStatus, FileKind, HostEntry, HostStatus, TransferState, TransferStatus,
+    ZmodemState, sftp_breadcrumbs,
+};
+use crate::theme::{self, Palette};
+
+pub const PRIMARY_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+
+pub fn icon_btn(glyph: &'static Icon, help: &str, variant: IconButtonVariant) -> IconButton {
+    IconButton::new(glyph)
+        .control_size(ControlSize::Small)
+        .variant(variant)
+        .help(help)
+}
+
+fn hairline_b(p: &Palette) -> Color {
+    p.border.alpha(if p.dark { 0.7 } else { 1.0 })
+}
+
+// ---------------------------------------------------------------------------
+// TopBar (36px, custom chrome, drag region, menu bar, window controls)
+// ---------------------------------------------------------------------------
+
+const MENU_TITLES: [&str; 5] = ["文件", "编辑", "视图", "连接", "帮助"];
+
+fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
+    let sc = PRIMARY_LABEL;
+    match index {
+        0 => vec![
+            MenuItem::new("new-connection", "新建连接…")
+                .icon(&icons::PLUS)
+                .shortcut(&[sc, "T"])
+                .into(),
+            MenuItem::new("open-settings", "设置…")
+                .icon(&icons::SETTINGS_GEAR)
+                .shortcut(&[sc, ","])
+                .into(),
+            MenuEntry::Separator,
+            MenuItem::new("close-tab", "关闭当前标签页")
+                .shortcut(&[sc, "W"])
+                .into(),
+            MenuItem::new("quit", "退出").danger(true).into(),
+        ],
+        1 => vec![
+            MenuItem::new("copy-placeholder", "复制终端选区").into(),
+            MenuItem::new("paste-placeholder", "粘贴").into(),
+            MenuEntry::Separator,
+            MenuItem::new("clear-placeholder", "清屏 (clear)").into(),
+        ],
+        2 => vec![
+            MenuItem::new("toggle-sidebar", "显示/隐藏侧栏")
+                .icon(&icons::LAYOUT_LEFT_PARTIAL)
+                .checked(s.main.sidebar_open)
+                .into(),
+            MenuItem::new("toggle-sftp", "显示/隐藏 SFTP 面板")
+                .checked(s.main.sftp.open)
+                .into(),
+            MenuItem::new("toggle-statusbar", "显示状态栏")
+                .checked(s.settings.show_status_bar)
+                .into(),
+            MenuEntry::Separator,
+            MenuItem::new("theme-dark", "深色主题")
+                .checked(s.main.theme == theme::ThemeMode::Dark)
+                .into(),
+            MenuItem::new("theme-light", "浅色主题")
+                .checked(s.main.theme == theme::ThemeMode::Light)
+                .into(),
+            MenuItem::new("palette", "命令面板…")
+                .shortcut(&[sc, "K"])
+                .into(),
+        ],
+        3 => vec![
+            MenuItem::new("connect-active", "连接到当前主机")
+                .icon(&icons::TERMINAL)
+                .into(),
+            MenuItem::new("disconnect-active", "断开当前标签页").into(),
+            MenuEntry::Separator,
+            MenuItem::new("next-tab", "下一个标签页").into(),
+        ],
+        _ => vec![
+            MenuItem::new("about-zzzterm", "关于 zzzterm").into(),
+            MenuItem::new("show-shortcuts", "键盘快捷键").into(),
+        ],
+    }
+}
+
+fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
+    match id {
+        "new-connection" => s.open_new_connection(),
+        "open-settings" => s.open_settings(),
+        "close-tab" => s.close_active_tab(),
+        "quit" => tx.close_window(),
+        "toggle-sidebar" => s.main.sidebar_open = !s.main.sidebar_open,
+        "toggle-sftp" => s.main.sftp.open = !s.main.sftp.open,
+        "toggle-statusbar" => {
+            s.settings.show_status_bar = !s.settings.show_status_bar;
+        }
+        "theme-dark" => {
+            s.settings.theme = theme::ThemeMode::Dark;
+            s.sync_appearance();
+        }
+        "theme-light" => {
+            s.settings.theme = theme::ThemeMode::Light;
+            s.sync_appearance();
+        }
+        "palette" => {
+            if !s.palette.is_open() {
+                s.palette.open();
+            }
+        }
+        "copy-placeholder" => {
+            if let Some(id) = s.main.active_tab {
+                s.copy_tab_selection(id, tx);
+            }
+        }
+        "paste-placeholder" => {
+            if let Some(id) = s.main.active_tab {
+                s.paste_clipboard_into_tab(id, tx);
+            }
+        }
+        "connect-active" => {
+            let target = s.main.selected_host.or_else(|| {
+                s.main
+                    .hosts
+                    .iter()
+                    .find(|h| h.recent || h.favorite)
+                    .map(|h| h.id)
+            });
+            if let Some(hid) = target {
+                s.connect_host(hid);
+            }
+        }
+        "disconnect-active" => s.close_active_tab(),
+        "next-tab" => {
+            if !s.main.tabs.is_empty() {
+                let cur = s
+                    .active_tab()
+                    .and_then(|t| s.main.tabs.iter().position(|x| x.id == t.id))
+                    .unwrap_or(0);
+                let next = (cur + 1) % s.main.tabs.len();
+                s.main.active_tab = Some(s.main.tabs[next].id);
+            }
+        }
+        "about-zzzterm" | "show-shortcuts" => {
+            s.settings.active_section = if id == "about-zzzterm" {
+                crate::model::Section::About
+            } else {
+                crate::model::Section::Shortcuts
+            };
+            s.open_settings();
+        }
+        _ => {}
+    }
+    tx.instant();
+}
+
+pub fn top_bar(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) -> El {
+    let mut bar = row()
+        .key("top-bar-row")
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .window_drag()
+        .child(
+            text("▚")
+                .key("app-icon")
+                .font(TextStyle::new(15.0, 700.0).lh(18.0))
+                .color(pal.accent)
+                .a11y_hidden(),
+        )
+        .child(
+            text("zzzterm")
+                .key("app-name")
+                .font(TextStyle::new(13.0, 600.0).lh(18.0))
+                .color(pal.text),
+        );
+
+    let mut menubar = row().key("menu-bar").h(28.0).gap(2.0).center_y();
+    for (i, title) in MENU_TITLES.iter().enumerate() {
+        let entries = menu_entries(i, s);
+        let trigger_key = format!("top-menu-trigger-{i}");
+        let btn = el()
+            .key(trigger_key.clone())
+            .role("menuitem")
+            .label(*title)
+            .h(24.0)
+            .px(8.0)
+            .radius(5.0)
+            .center()
+            .child(text(*title).font(p.meta()).color(pal.text));
+        let menu = ActionMenu::new(
+            format!("top-menu-{i}"),
+            &entries,
+            &s.menus[i],
+            move |s: &mut AppState| &mut s.menus[i],
+        )
+        .label(*title)
+        .min_width(210.0)
+        .on_choose(on_menu_choose);
+        menubar = menubar.child(menu.trigger(btn));
+        menu.mount(p, &trigger_key, layer);
+    }
+    bar = bar
+        .child(menubar)
+        .child(el().key("top-bar-spacer").grow(1.0));
+
+    let controls = row()
+        .key("window-controls")
+        .h(30.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            el().key("window-minimize")
+                .role("button")
+                .label("最小化")
+                .size(34.0, 24.0)
+                .radius(5.0)
+                .center()
+                .child(icon(&icons::MINUS, 13.0).color(pal.text_muted))
+                .on_press(|_s: &mut AppState, tx: &mut Tx| tx.minimize()),
+        )
+        .child(
+            el().key("window-maximize")
+                .role("button")
+                .label("最大化")
+                .size(34.0, 24.0)
+                .radius(5.0)
+                .center()
+                .child(icon(&icons::OUTLINE_MAXIMIZE, 13.0).color(pal.text_muted))
+                .on_press(|_s: &mut AppState, tx: &mut Tx| tx.toggle_maximized()),
+        )
+        .child(
+            el().key("window-close")
+                .role("button")
+                .label("关闭窗口")
+                .size(34.0, 24.0)
+                .radius(5.0)
+                .center()
+                .fill(if s.close_hover {
+                    pal.error.alpha(0.2)
+                } else {
+                    pal.bg_dark.alpha(0.0)
+                })
+                .child(icon(&icons::CLOSE, 13.0).color(if s.close_hover {
+                    pal.error
+                } else {
+                    pal.text_muted
+                }))
+                .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
+                    s.close_hover = hovered;
+                    tx.instant();
+                })
+                .on_press(|_s: &mut AppState, tx: &mut Tx| tx.close_window()),
+        );
+
+    col()
+        .key("top-bar")
+        .w_full()
+        .shrink()
+        .fill(pal.bg_dark)
+        .child(bar.child(controls))
+        .child(
+            el().key("top-bar-border")
+                .w_full()
+                .h(p.hair.max(0.5))
+                .fill(hairline_b(&pal))
+                .a11y_hidden(),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar (hosts + filter)
+// ---------------------------------------------------------------------------
+
+fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
+    let id = h.id;
+    let dot = match h.status {
+        HostStatus::Connected => el()
+            .key("host-status-dot")
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(pal.success)
+            .box_shadow(rune::Shadow {
+                spread: 0.0,
+                blur: 6.0,
+                color: pal.success.alpha(0.65),
+                ..Default::default()
+            }),
+        HostStatus::Connecting => p.pulsing_dot(Tone::Warning),
+        HostStatus::Disconnected => el()
+            .key("host-status-dot")
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(pal.text_muted.alpha(0.65)),
+    };
+    let meta = format!("{}@{}:{}", h.username, h.host, h.port);
+    row()
+        .key(format!("host-item-{id}"))
+        .role("button")
+        .label(h.name.clone())
+        .w_full()
+        .h(42.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(if active {
+            pal.bg_active
+        } else {
+            pal.bg_dark.alpha(0.0)
+        })
+        .border_sides(
+            [0.0, 0.0, 0.0, if active { 2.0 } else { 0.0 }],
+            if active {
+                pal.accent
+            } else {
+                pal.bg_dark.alpha(0.0)
+            },
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.select_host(id);
+            tx.instant();
+        })
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.connect_host(id);
+            tx.instant();
+        })
+        .child(dot)
+        .child(
+            icon(&icons::SERVER, 13.0)
+                .color(pal.text_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .key("host-text")
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(h.name.clone())
+                        .key("host-name")
+                        .font(p.row_title())
+                        .color(pal.text)
+                        .truncate(),
+                )
+                .child(
+                    text(meta)
+                        .key("host-meta")
+                        .font(p.meta())
+                        .color(pal.text_muted)
+                        .truncate(),
+                ),
+        )
+}
+
+pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
+    let bg = if s.settings.frosted_sidebar {
+        pal.bg_panel.alpha(0.9)
+    } else {
+        pal.bg_dark
+    };
+    let col_el = col()
+        .key("sidebar")
+        .w(s.settings.sidebar_width as f32)
+        .h_full()
+        .shrink()
+        .fill(bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], hairline_b(&pal))
+        .child(
+            row()
+                .key("sidebar-header")
+                .w_full()
+                .h(42.0)
+                .px(12.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text("连接")
+                        .key("sidebar-title")
+                        .font(p.strong())
+                        .color(pal.text),
+                )
+                .child(
+                    icon_btn(
+                        &icons::PLUS,
+                        "新建连接 (Ctrl+T)",
+                        IconButtonVariant::GhostMuted,
+                    )
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.open_new_connection();
+                        tx.instant();
+                    })
+                    .build(p.k)
+                    .key("sidebar-new-host"),
+                ),
+        )
+        .child(
+            col().key("sidebar-search").w_full().px(10.0).pb(8.0).child(
+                TextInput::new(&s.main.host_filter_edit)
+                    .placeholder("搜索主机…")
+                    .label("搜索主机")
+                    .width(None)
+                    .on_edit(|s: &mut AppState| &mut s.main.host_filter_edit)
+                    .build(p.k)
+                    .key("host-filter-input"),
+            ),
+        );
+
+    let filtered = s.filtered_hosts();
+    let favs: Vec<&HostEntry> = filtered.iter().copied().filter(|h| h.favorite).collect();
+    let recents: Vec<&HostEntry> = filtered.iter().copied().filter(|h| h.recent).collect();
+    let mut list = col().key("sidebar-list").w_full().px(4.0).gap(4.0);
+    if !favs.is_empty() {
+        let mut group = col()
+            .key("sidebar-group-favorites")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text("收藏")
+                    .key("section-favorites")
+                    .font(p.label())
+                    .color(pal.text_muted)
+                    .mt(4.0)
+                    .mb(4.0),
+            );
+        for h in favs {
+            let active = s.main.selected_host == Some(h.id);
+            group = group.child(host_item(h, active, p, pal));
+        }
+        list = list.child(group);
+    }
+    if !recents.is_empty() {
+        let mut group = col().key("sidebar-group-recents").w_full().gap(2.0).child(
+            text("最近会话")
+                .key("section-recents")
+                .font(p.label())
+                .color(pal.text_muted)
+                .mt(4.0)
+                .mb(4.0),
+        );
+        for h in recents {
+            let active = s.main.selected_host == Some(h.id);
+            group = group.child(host_item(h, active, p, pal));
+        }
+        list = list.child(group);
+    }
+    if filtered.is_empty() {
+        list = list.child(
+            text("没有匹配的主机")
+                .key("host-filter-empty")
+                .font(p.meta())
+                .color(pal.text_muted)
+                .px(10.0)
+                .py(10.0),
+        );
+    }
+
+    col_el.child(list)
+}
+
+// ---------------------------------------------------------------------------
+// TabBar (34px) + TabsRight
+// ---------------------------------------------------------------------------
+
+pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
+    let mut tabs_row = row().key("tabs-list").h(34.0).gap(2.0).center_y().px(6.0);
+
+    for t in &s.main.tabs {
+        let id = t.id;
+        let active = s.main.active_tab == Some(id);
+        let can_clone = t
+            .term
+            .session
+            .as_ref()
+            .is_some_and(|s| s.can_clone_channel());
+        let has_many_tabs = s.main.tabs.len() > 1;
+        let dot: El = match &t.conn {
+            ConnectionStatus::Connecting => p.pulsing_dot(Tone::Warning),
+            ConnectionStatus::Connected => el().size(7.0, 7.0).radius(3.5).fill(pal.success),
+            ConnectionStatus::Error(_) => el().size(7.0, 7.0).radius(3.5).fill(pal.error),
+            ConnectionStatus::Disconnected => el().size(7.0, 7.0).radius(3.5).fill(pal.text_muted),
+        };
+        tabs_row = tabs_row.child(
+            row()
+                .key(format!("tab-{id}"))
+                .role("tab")
+                .label(t.title.clone())
+                .h(34.0)
+                .px(10.0)
+                .gap(7.0)
+                .center_y()
+                .fill(if active {
+                    pal.bg
+                } else {
+                    pal.bg_dark.alpha(0.0)
+                })
+                .border_sides(
+                    [0.0, 0.0, if active { 2.0 } else { 0.0 }, 0.0],
+                    if active {
+                        pal.accent
+                    } else {
+                        pal.bg_dark.alpha(0.0)
+                    },
+                )
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.select_tab(id);
+                    tx.instant();
+                })
+                .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+                    s.select_tab(id);
+                    for m in &mut s.menus {
+                        m.close();
+                    }
+                    let menu = PopupMenu::new()
+                        .item(PopupItem::new("tab-duplicate", "复制标签页"))
+                        .item(PopupItem::new("tab-clone-channel", "复制会话").enabled(can_clone))
+                        .separator()
+                        .item(PopupItem::new("tab-close", "关闭标签页").destructive(true))
+                        .item(
+                            PopupItem::new("tab-close-others", "关闭其他标签页")
+                                .enabled(has_many_tabs),
+                        );
+                    tx.popup_menu(
+                        menu,
+                        (p.x, p.y),
+                        move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                            s.open_menu = None;
+                            match picked {
+                                Some("tab-duplicate") => {
+                                    s.duplicate_tab(id);
+                                }
+                                Some("tab-clone-channel") => {
+                                    s.clone_tab_via_channel(id);
+                                }
+                                Some("tab-close") => {
+                                    s.close_tab(id);
+                                }
+                                Some("tab-close-others") => {
+                                    s.close_other_tabs(id);
+                                }
+                                _ => {}
+                            }
+                            tx.instant();
+                        },
+                    );
+                    tx.instant();
+                })
+                .child(dot)
+                .child(
+                    text(t.title.clone())
+                        .key("tab-title")
+                        .font(p.meta())
+                        .color(if active { pal.text } else { pal.text_muted }),
+                )
+                .child(
+                    el().key(format!("tab-close-{id}"))
+                        .role("button")
+                        .label(format!("关闭 {}", t.title))
+                        .size(18.0, 18.0)
+                        .radius(4.0)
+                        .center()
+                        .focusable(false)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.close_tab(id);
+                            tx.instant();
+                        })
+                        .child(text("×").font(p.meta()).color(pal.text_muted)),
+                ),
+        );
+    }
+
+    tabs_row = tabs_row.child(
+        icon_btn(
+            &icons::PLUS,
+            "新建连接 (Ctrl+T)",
+            IconButtonVariant::GhostMuted,
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.open_new_connection();
+            tx.instant();
+        })
+        .build(p.k)
+        .key("tab-new"),
+    );
+
+    let sftp_open = s.main.sftp.open;
+    let split_on = s.active_tab().map(|t| t.split).unwrap_or(false);
+    let right = row()
+        .key("tabs-right")
+        .h(34.0)
+        .gap(4.0)
+        .pr(8.0)
+        .center_y()
+        .child(
+            el().key("tab-toggle-sftp")
+                .role("button")
+                .label("切换 SFTP 面板")
+                .h(24.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .fill(if sftp_open {
+                    pal.bg_active
+                } else {
+                    pal.bg_dark.alpha(0.0)
+                })
+                .border(
+                    1.0,
+                    if sftp_open {
+                        pal.accent.alpha(0.5)
+                    } else {
+                        pal.border.alpha(0.6)
+                    },
+                )
+                .child(text("SFTP").font(p.meta()).color(if sftp_open {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                }))
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.main.sftp.open = !s.main.sftp.open;
+                    let open = s.main.sftp.open;
+                    if let Some(t) = s.active_tab_mut() {
+                        t.sftp_enabled = open;
+                    }
+                    tx.instant();
+                }),
+        )
+        .child(
+            icon_btn(
+                &icons::SPLIT,
+                "分屏 (切换当前标签分屏)",
+                IconButtonVariant::GhostMuted,
+            )
+            .pressed(split_on)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if let Some(t) = s.active_tab_mut() {
+                    t.split = !t.split;
+                }
+                tx.instant();
+            })
+            .build(p.k)
+            .key("tab-toggle-split"),
+        );
+
+    col()
+        .key("tab-bar")
+        .w_full()
+        .shrink()
+        .fill(pal.bg_dark)
+        .child(
+            row()
+                .key("tab-bar-inner")
+                .w_full()
+                .h(34.0)
+                .center_y()
+                .child(tabs_row)
+                .child(el().key("tab-bar-spacer").grow(1.0))
+                .child(right),
+        )
+        .child(
+            el().key("tab-bar-border")
+                .w_full()
+                .h(p.hair.max(0.5))
+                .fill(hairline_b(&pal))
+                .a11y_hidden(),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// TerminalBody (El::grid or EmptyState)
+// ---------------------------------------------------------------------------
+
+fn term_grid_el(t: &crate::model::TabState, pal: Palette, suffix: &str, ui_scale: f32) -> El {
+    let mut g = grid(
+        t.cols,
+        theme::CELL_W * ui_scale,
+        theme::CELL_H * ui_scale,
+        t.term.rows.clone(),
+    )
+    .key(format!("terminal-grid{suffix}"))
+    .label(format!("terminal screen {}", t.title))
+    .focusable(true)
+    .keyboard_focus_only();
+    if t.term.cursor_visible {
+        g = g
+            .grid_caret(t.term.cursor.0, t.term.cursor.1)
+            .grid_caret_color(pal.accent);
+    }
+    g
+}
+
+pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
+    let body = col()
+        .key("terminal-body")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .fill(pal.bg);
+
+    let Some(tab) = s.active_tab() else {
+        let shortcut = if cfg!(target_os = "macos") {
+            vec!["⌘", "T"]
+        } else {
+            vec!["Ctrl", "T"]
+        };
+        let hint: Vec<&str> = shortcut;
+        return body.center().child(
+            EmptyState::new("no-tabs-empty", &icons::TERMINAL, "还没有连接")
+                .description("从左侧双击一台主机发起连接（单击仅选中），或新建一个 SSH 连接。")
+                .action(
+                    Button::new("新建连接")
+                        .tone(ButtonTone::Primary)
+                        .key("empty-new-connection")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.open_new_connection();
+                            tx.instant();
+                        })
+                        .build(p),
+                )
+                .hint(&hint)
+                .build(p),
+        );
+    };
+
+    let mut body = body;
+    if let ConnectionStatus::Error(msg) = &tab.conn {
+        body = body.child(
+            Callout::danger("terminal-error-callout", "SSH 连接错误")
+                .description(msg.clone())
+                .build(p),
+        );
+    }
+
+    if let Some(card) = zmodem_card(s, p, pal) {
+        body = body.child(card);
+    }
+
+    let tab_id = tab.id;
+    let has_sel = tab.sel_all;
+    let surface = col()
+        .key("terminal-surface")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .focusable(true)
+        .keyboard_focus_only()
+        .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
+            s.terminal_focused = focused;
+            tx.instant();
+        })
+        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
+            super::terminal_key_handler(s, ev, tx)
+        })
+        .on_paste(move |s: &mut AppState, text: &str, tx: &mut Tx| {
+            s.paste_text_into_tab(tab_id, text);
+            tx.instant();
+        })
+        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+            s.terminal_focused = true;
+            s.select_tab(tab_id);
+            for m in &mut s.menus {
+                m.close();
+            }
+            let menu = PopupMenu::new()
+                .item(
+                    PopupItem::new("term-select-all", "全选")
+                        .key_equivalent("ctrl+shift+a".parse().unwrap()),
+                )
+                .item(
+                    PopupItem::new("term-copy", "复制")
+                        .enabled(has_sel)
+                        .key_equivalent("ctrl+shift+c".parse().unwrap()),
+                )
+                .item(
+                    PopupItem::new("term-paste", "粘贴")
+                        .key_equivalent("ctrl+shift+v".parse().unwrap()),
+                )
+                .separator()
+                .item(PopupItem::new("term-clear-selection", "取消选择").enabled(has_sel));
+            tx.popup_menu(
+                menu,
+                (p.x, p.y),
+                move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                    s.open_menu = None;
+                    match picked {
+                        Some("term-select-all") => {
+                            s.select_all_tab(tab_id);
+                        }
+                        Some("term-copy") => {
+                            s.copy_tab_selection(tab_id, tx);
+                        }
+                        Some("term-paste") => {
+                            s.paste_clipboard_into_tab(tab_id, tx);
+                        }
+                        Some("term-clear-selection") => {
+                            s.clear_selection_tab(tab_id);
+                        }
+                        _ => {}
+                    }
+                    s.terminal_focused = true;
+                    tx.instant();
+                },
+            );
+            tx.instant();
+        })
+        .child(term_grid_el(tab, pal, "", s.settings.ui_scale));
+
+    let view_content: El = if tab.split {
+        row()
+            .key("terminal-split-row")
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .child(
+                col()
+                    .key("split-left")
+                    .w_full()
+                    .h_full()
+                    .grow(1.0)
+                    .w(0.0)
+                    .child(surface),
+            )
+            .child(
+                col()
+                    .key("split-right")
+                    .w_full()
+                    .h_full()
+                    .grow(1.0)
+                    .w(0.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], pal.border)
+                    .pl(8.0)
+                    .child(term_grid_el(tab, pal, "-split", s.settings.ui_scale)),
+            )
+    } else {
+        surface
+    };
+
+    body.child(
+        col()
+            .key("terminal-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .items_start()
+            .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+                let scale = s.settings.ui_scale.max(0.1);
+                let cols = (rect[2] / (theme::CELL_W * scale)).floor() as i32;
+                let lines = (rect[3] / (theme::CELL_H * scale)).floor() as i32;
+                if cols >= 20 && lines >= 5 && s.apply_viewport_cells(cols as u16, lines as u16) {
+                    tx.instant();
+                }
+            })
+            .child(view_content),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ZMODEM transfer card (independent UI state, above terminal-surface)
+// ---------------------------------------------------------------------------
+
+fn zmodem_card(s: &AppState, p: Paint, pal: Palette) -> Option<El> {
+    let tab = s.active_tab()?;
+    let has_notice = tab.zmodem_notice.is_some();
+    if matches!(tab.zmodem, ZmodemState::Idle) && !has_notice {
+        return None;
+    }
+
+    let state_text = match &tab.zmodem {
+        ZmodemState::Idle => "已完成",
+        ZmodemState::Offering => "等待开始",
+        ZmodemState::Transferring { .. } => "传输中",
+        ZmodemState::Finishing => "收尾中",
+        ZmodemState::Error(_) => "失败",
+    };
+    let accent = match &tab.zmodem {
+        ZmodemState::Error(_) => pal.error,
+        ZmodemState::Idle => pal.success,
+        _ => pal.accent,
+    };
+
+    let mut root = col()
+        .key("zmodem-panel")
+        .w_full()
+        .shrink()
+        .fill(pal.bg_dark)
+        .border_sides([1.0, 1.0, 1.0, 1.0], hairline_b(&pal))
+        .radius(6.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0);
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text("ZMODEM").font(p.strong()).color(pal.text));
+    header = header.child(text(state_text).font(p.meta()).color(accent));
+    header = header.child(el().key("zmodem-header-spacer").grow(1.0));
+
+    if tab.zmodem.is_busy() {
+        header = header.child(
+            Button::new("取消")
+                .size(ButtonSize::Small)
+                .tone(ButtonTone::GhostMuted)
+                .key("zmodem-cancel")
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.zmodem_cancel();
+                    tx.instant();
+                })
+                .build(p),
+        );
+    } else {
+        header = header.child(
+            Button::new("关闭")
+                .size(ButtonSize::Small)
+                .tone(ButtonTone::GhostMuted)
+                .key("zmodem-dismiss")
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.zmodem_dismiss();
+                    tx.instant();
+                })
+                .build(p),
+        );
+    }
+    root = root.child(header);
+
+    match &tab.zmodem {
+        ZmodemState::Offering => {
+            root = root.child(
+                text(&tab.zmodem_detail)
+                    .key("zmodem-detail")
+                    .font(p.meta())
+                    .color(pal.text_muted),
+            );
+            root = root.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().key("zmodem-upload-input-wrap").grow(1.0).child(
+                            TextInput::new(&s.main.sftp.zmodem_upload_edit)
+                                .label("本地文件路径（ZMODEM 上传用）")
+                                .placeholder("本地文件路径（远端 rz 上传用）")
+                                .width(None)
+                                .on_edit(|s: &mut AppState| &mut s.main.sftp.zmodem_upload_edit)
+                                .build(p.k)
+                                .key("zmodem-upload-path"),
+                        ),
+                    )
+                    .child(
+                        Button::new("发送文件")
+                            .size(ButtonSize::Small)
+                            .tone(ButtonTone::Primary)
+                            .key("zmodem-send-btn")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                s.zmodem_send_from_edit();
+                                tx.instant();
+                            })
+                            .build(p),
+                    ),
+            );
+        }
+        ZmodemState::Transferring { name, progress } => {
+            let segs = 24usize;
+            let prog = progress.clamp(0.0, 1.0);
+            let filled = (prog * segs as f32).round() as usize;
+            let mut bar = row()
+                .key("zmodem-progress-bar")
+                .w_full()
+                .h(4.0)
+                .gap(0.0)
+                .radius(2.0);
+            for i in 0..segs {
+                let seg = el().key(format!("zmodem-seg-{i}")).w(0.0).grow(1.0).h(4.0);
+                let seg = if i < filled {
+                    seg.fill(theme::mix(
+                        pal.accent,
+                        pal.cyan,
+                        i as f32 / (segs - 1) as f32,
+                    ))
+                } else {
+                    seg.fill(pal.bg_active)
+                };
+                bar = bar.child(seg);
+            }
+            root = root
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(name.clone())
+                                .key("zmodem-file-name")
+                                .font(p.meta())
+                                .color(pal.text)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(tab.zmodem_speed.clone())
+                                .key("zmodem-speed")
+                                .font(p.meta())
+                                .color(pal.text_muted),
+                        )
+                        .child(
+                            text(format!("{:.1}%", prog * 100.0))
+                                .key("zmodem-progress-pct")
+                                .font(p.meta())
+                                .color(pal.accent),
+                        ),
+                )
+                .child(bar)
+                .child(
+                    text(&tab.zmodem_detail)
+                        .key("zmodem-detail")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(pal.text_muted),
+                );
+        }
+        ZmodemState::Finishing => {
+            root = root.child(
+                text(&tab.zmodem_detail)
+                    .key("zmodem-detail")
+                    .font(p.meta())
+                    .color(pal.text_muted),
+            );
+        }
+        ZmodemState::Error(e) => {
+            root = root.child(
+                text(e.clone())
+                    .key("zmodem-error")
+                    .font(p.meta())
+                    .color(pal.error),
+            );
+        }
+        ZmodemState::Idle => {
+            if let Some(notice) = &tab.zmodem_notice {
+                root = root.child(
+                    text(notice.clone())
+                        .key("zmodem-notice")
+                        .font(p.meta())
+                        .color(pal.text),
+                );
+            }
+        }
+    }
+
+    Some(root)
+}
+
+// ---------------------------------------------------------------------------
+// SftpPanel (280px, collapsible)
+// ---------------------------------------------------------------------------
+
+fn transfer_item(t: &TransferState, pal: Palette) -> El {
+    // El has no public horizontal fill-gradient setter at this rev, so render an
+    // accent->cyan gradient track from 24 interpolated color segments clipped by progress.
+    let id = t.id;
+    let segs = 24usize;
+    let filled = ((t.progress.clamp(0.0, 1.0)) * segs as f32).round() as usize;
+    let mut bar = row()
+        .key("progress-bar")
+        .w_full()
+        .h(4.0)
+        .gap(0.0)
+        .radius(2.0);
+    for i in 0..segs {
+        let c = match t.status {
+            TransferStatus::Failed(_) => pal.error,
+            _ => theme::mix(pal.accent, pal.cyan, i as f32 / (segs - 1) as f32),
+        };
+        let seg = el()
+            .key(format!("seg-{i}"))
+            .w(0.0)
+            .grow(1.0)
+            .h(4.0)
+            .fill(if i < filled { c } else { pal.bg_hover });
+        bar = bar.child(seg);
+    }
+
+    let status_text = match &t.status {
+        TransferStatus::Running => {
+            if t.speed.is_empty() {
+                t.eta.clone()
+            } else {
+                format!("{} · {}", t.speed, t.eta)
+            }
+        }
+        TransferStatus::Done => "已完成".to_string(),
+        TransferStatus::Cancelled => "已取消".to_string(),
+        TransferStatus::Failed(_) => "传输失败".to_string(),
+    };
+    let status_color = match t.status {
+        TransferStatus::Done => pal.success,
+        TransferStatus::Failed(_) => pal.error,
+        _ => pal.text_muted,
+    };
+
+    col()
+        .key(format!("transfer-item-{id}"))
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], pal.border.alpha(0.5))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(t.name.clone())
+                        .key("transfer-name")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(pal.text)
+                        .truncate(),
+                )
+                .child(
+                    el().key(format!("transfer-cancel-{id}"))
+                        .role("button")
+                        .label(format!("取消传输 {}", t.name))
+                        .size(18.0, 18.0)
+                        .center()
+                        .focusable(false)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.cancel_transfer(id);
+                            tx.instant();
+                        })
+                        .child(
+                            text("×")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(pal.text_muted),
+                        ),
+                ),
+        )
+        .child(bar)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(format!("{:.0}%", t.progress * 100.0))
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(pal.text_muted),
+                )
+                .child(
+                    text(status_text)
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(status_color),
+                ),
+        )
+}
+
+fn sftp_file_row(
+    i: usize,
+    f: &crate::model::FileEntry,
+    selected: bool,
+    p: Paint,
+    pal: Palette,
+) -> El {
+    let is_dir = f.kind == FileKind::Dir;
+    let name = if is_dir {
+        format!("{}/", f.name)
+    } else {
+        f.name.clone()
+    };
+    let glyph = if is_dir {
+        &icons::FOLDER
+    } else {
+        &icons::FILE_DOCUMENT
+    };
+    let icon_color = if is_dir { pal.accent } else { pal.text_muted };
+    row()
+        .key(format!("file-item-{i}"))
+        .role("button")
+        .label(f.name.clone())
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .fill(if selected {
+            pal.bg_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.sftp_activate_entry(i);
+            tx.instant();
+        })
+        .child(icon(glyph, 13.0).color(icon_color))
+        .child(
+            text(name)
+                .font(p.meta())
+                .color(pal.text)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(text(f.meta.clone()).font(p.meta()).color(pal.text_muted))
+}
+
+pub fn sftp_panel(s: &AppState, p: Paint, pal: Palette) -> El {
+    let active = s.active_tab();
+    let zm_busy = active.is_some_and(|t| t.zmodem.is_busy());
+
+    let mut files_col = col()
+        .key("sftp-file-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    let ready = active.is_some_and(|t| t.sftp.ready);
+    if let Some(tab) = active.filter(|t| t.sftp.ready) {
+        if let Some(err) = &tab.sftp.error {
+            files_col = files_col.child(
+                text(err.clone())
+                    .key("sftp-error")
+                    .font(TextStyle::new(10.0, 400.0))
+                    .color(pal.error)
+                    .px(10.0)
+                    .py(2.0)
+                    .truncate(),
+            );
+        }
+        if tab.sftp.cwd != "/" && !tab.sftp.cwd.is_empty() {
+            files_col = files_col.child(
+                row()
+                    .key("sftp-file-up")
+                    .role("button")
+                    .label("上一级目录")
+                    .w_full()
+                    .h(26.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.sftp_up();
+                        tx.instant();
+                    })
+                    .child(icon(&icons::ARROW_UP, 12.0).color(pal.text_muted))
+                    .child(text("../").font(p.meta()).color(pal.text_muted)),
+            );
+        }
+        for (i, f) in tab.sftp.files.iter().enumerate() {
+            let selected = tab.sftp.selected == Some(i);
+            files_col = files_col.child(sftp_file_row(i, f, selected, p, pal));
+        }
+        if tab.sftp.files.is_empty() && !tab.sftp.loading {
+            files_col = files_col.child(
+                text("空目录")
+                    .key("sftp-dir-empty")
+                    .font(p.meta())
+                    .color(pal.text_muted)
+                    .px(10.0)
+                    .py(8.0),
+            );
+        }
+    } else {
+        let (title, desc) = match active {
+            None => (
+                "SFTP 未连接",
+                "先连接一台主机，SFTP 子系统会自动挂载".to_string(),
+            ),
+            Some(tab) => {
+                if let Some(err) = &tab.sftp.error {
+                    ("SFTP 未连接", err.clone())
+                } else {
+                    ("SFTP 未连接", "SFTP 子系统正在后台初始化…".to_string())
+                }
+            }
+        };
+        files_col = files_col.center().child(
+            EmptyState::new("sftp-empty", &icons::FOLDER, title)
+                .description(desc)
+                .build(p),
+        );
+    }
+
+    let mut breadcrumb = row()
+        .key("sftp-breadcrumb")
+        .h(28.0)
+        .px(10.0)
+        .gap(4.0)
+        .center_y();
+    if ready {
+        let crumbs = sftp_breadcrumbs(&active.unwrap().sftp.cwd);
+        let last = crumbs.len().saturating_sub(1);
+        for (i, (label, full_path)) in crumbs.into_iter().enumerate() {
+            if i > 0 {
+                breadcrumb = breadcrumb.child(text("/").font(p.meta()).color(pal.text_muted));
+            }
+            let crumb_label = if i == 0 {
+                "根".to_string()
+            } else {
+                label.clone()
+            };
+            let ink = if i == last { pal.text } else { pal.accent };
+            breadcrumb = breadcrumb.child(
+                el().key(format!("sftp-crumb-{i}"))
+                    .role("button")
+                    .label(label)
+                    .px(3.0)
+                    .focusable(false)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.sftp_go_to(full_path.clone());
+                        tx.instant();
+                    })
+                    .child(text(crumb_label).font(p.meta()).color(ink)),
+            );
+        }
+    } else {
+        breadcrumb = breadcrumb.child(text("—").font(p.meta()).color(pal.text_muted));
+    }
+
+    let tab_transfers: Vec<&TransferState> = s
+        .main
+        .transfers
+        .iter()
+        .filter(|t| Some(t.tab_id) == s.main.active_tab)
+        .collect();
+    let mut queue = col().key("transfer-queue").w_full().shrink_by(0.0);
+    if !tab_transfers.is_empty() {
+        queue = queue.child(
+            text("传输队列")
+                .font(p.label())
+                .color(pal.text_muted)
+                .px(10.0)
+                .pt(8.0)
+                .pb(4.0),
+        );
+        for t in tab_transfers {
+            queue = queue.child(transfer_item(t, pal));
+        }
+    }
+
+    col()
+        .key("sftp-panel")
+        .w(280.0)
+        .h_full()
+        .shrink()
+        .fill(pal.bg_dark)
+        .border_sides([0.0, 0.0, 0.0, 1.0], hairline_b(&pal))
+        .child(
+            row()
+                .key("sftp-header")
+                .w_full()
+                .h(36.0)
+                .px(12.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text("SFTP")
+                        .key("sftp-title")
+                        .font(p.strong())
+                        .color(pal.text),
+                )
+                .child(
+                    icon_btn(
+                        &icons::CLOSE_SMALL,
+                        "关闭 SFTP 面板",
+                        IconButtonVariant::GhostMuted,
+                    )
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.main.sftp.open = false;
+                        tx.instant();
+                    })
+                    .build(p.k)
+                    .key("sftp-close"),
+                ),
+        )
+        .child(breadcrumb)
+        .child(
+            row()
+                .key("sftp-toolbar")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(4.0)
+                .child(
+                    Button::new("上传")
+                        .size(ButtonSize::Small)
+                        .tone(ButtonTone::GhostMuted)
+                        .disabled(zm_busy)
+                        .key("sftp-upload")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.sftp_upload_from_edit();
+                            tx.instant();
+                        })
+                        .build(p),
+                )
+                .child(
+                    Button::new("下载")
+                        .size(ButtonSize::Small)
+                        .tone(ButtonTone::GhostMuted)
+                        .disabled(zm_busy)
+                        .key("sftp-download")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.sftp_download_selected();
+                            tx.instant();
+                        })
+                        .build(p),
+                )
+                .child(
+                    Button::new("刷新")
+                        .size(ButtonSize::Small)
+                        .tone(ButtonTone::GhostMuted)
+                        .key("sftp-refresh")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.sftp_refresh();
+                            tx.instant();
+                        })
+                        .build(p),
+                ),
+        )
+        .child(
+            el().key("sftp-upload-input-wrap")
+                .w_full()
+                .px(8.0)
+                .py(2.0)
+                .child(
+                    TextInput::new(&s.main.sftp.upload_edit)
+                        .label("本地文件路径（上传用）")
+                        .placeholder("本地文件路径（上传用）")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.main.sftp.upload_edit)
+                        .build(p.k)
+                        .key("sftp-upload-path"),
+                ),
+        )
+        .child(files_col)
+        .child(queue)
+}
+
+// ---------------------------------------------------------------------------
+// StatusBar (24px, read-only derived from state)
+// ---------------------------------------------------------------------------
+
+pub fn status_bar(s: &AppState, p: Paint, pal: Palette) -> El {
+    let (conn_label, conn_color, size_str, user_host) = match s.active_tab() {
+        Some(t) => {
+            let c = match &t.conn {
+                ConnectionStatus::Connected => ("已连接", pal.success),
+                ConnectionStatus::Connecting => ("连接中…", pal.warning),
+                ConnectionStatus::Disconnected => ("未连接", pal.text_muted),
+                ConnectionStatus::Error(_) => ("连接错误", pal.error),
+            };
+            (
+                c.0.to_string(),
+                c.1,
+                format!("{}×{}", t.cols, t.lines),
+                t.username_host.clone(),
+            )
+        }
+        None => (
+            "未连接".to_string(),
+            pal.text_muted,
+            "0×0".into(),
+            "—".into(),
+        ),
+    };
+
+    let zm_label = match s
+        .active_tab()
+        .map(|t| &t.zmodem)
+        .unwrap_or(&ZmodemState::Idle)
+    {
+        ZmodemState::Idle => "ZMODEM: 空闲".to_string(),
+        ZmodemState::Offering => "ZMODEM: 提议中…".to_string(),
+        ZmodemState::Transferring { name, progress } => {
+            format!("ZMODEM: {} {:.0}%", name, progress * 100.0)
+        }
+        ZmodemState::Finishing => "ZMODEM: 完成中".to_string(),
+        ZmodemState::Error(e) => format!("ZMODEM 错误: {e}"),
+    };
+    let transfer_count = s.main.transfers.len();
+
+    let item = |txt: String, key: &str, color: Color| {
+        text(txt)
+            .key(key.to_string())
+            .font(p.meta())
+            .color(color)
+            .px(6.0)
+    };
+
+    col()
+        .key("status-bar")
+        .w_full()
+        .shrink()
+        .fill(pal.bg_dark)
+        .child(
+            el().key("status-bar-top-border")
+                .w_full()
+                .h(p.hair.max(0.5))
+                .fill(hairline_b(&pal))
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .key("status-bar-row")
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("status-conn-pill")
+                        .gap(5.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(conn_color))
+                        .child(item(conn_label, "status-connection", conn_color)),
+                )
+                .child(item(user_host.clone(), "status-user-host", pal.text))
+                .child(item(size_str, "status-size", pal.text_muted))
+                .child(item("UTF-8".into(), "status-encoding", pal.text_muted))
+                .child(item(
+                    "SSH-2.0 · russh".into(),
+                    "status-ssh-version",
+                    pal.text_muted,
+                ))
+                .child(el().key("status-spacer").grow(1.0))
+                .child(item(zm_label, "status-zmodem", pal.text_muted))
+                .child(item(
+                    format!("SFTP 传输: {transfer_count}"),
+                    "status-sftp-count",
+                    pal.text_muted,
+                )),
+        )
+}

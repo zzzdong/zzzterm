@@ -1,0 +1,531 @@
+//! `SettingsWindow` (ui.md §3): ModalPanel 760×540 (overriding preset max_w 640).
+
+use anomaly_rune_ui::{
+    Button, ButtonTone, ConfirmButton, ModalPanel, ModalSheet, ModalWidth, NavItem, Paint, Picker,
+    PickerOption, PickerStyle, ScrimBounds, Segmented, SettingsRow, SettingsSection, StatusPill,
+    Toast, Tone,
+};
+use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune_theme_opencode::icons;
+
+use crate::model::{AppState, Section};
+use crate::theme::{self, Palette, ThemeMode};
+
+fn kbd(keys: &[&str], p: Paint, pal: Palette) -> El {
+    let mut r = row().gap(3.0).center_y();
+    for k in keys {
+        r = r.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(pal.bg_dark)
+                .border(1.0, pal.border)
+                .child(text(*k).font(p.tabular(p.meta())).color(pal.text)),
+        );
+    }
+    r
+}
+
+fn scale_picker(s: &AppState, p: Paint, popups: &mut Vec<El>) -> El {
+    let options = [
+        PickerOption::new("1", "100%"),
+        PickerOption::new("1.1", "110%"),
+        PickerOption::new("1.25", "125%"),
+        PickerOption::new("1.5", "150%"),
+    ];
+    let selected = match s.settings.ui_scale {
+        v if (v - 1.1).abs() < 1e-4 => "1.1",
+        v if (v - 1.25).abs() < 1e-4 => "1.25",
+        v if (v - 1.5).abs() < 1e-4 => "1.5",
+        _ => "1",
+    };
+    Picker::new(
+        "settings-scale-picker",
+        &options,
+        Some(selected),
+        &s.settings.scale_picker,
+        |s: &mut AppState| &mut s.settings.scale_picker,
+    )
+    .style(PickerStyle::Field)
+    .label("界面缩放")
+    .width(120.0)
+    .on_choose(|s: &mut AppState, id, tx: &mut Tx| {
+        s.settings.ui_scale = match id {
+            "1.1" => 1.1,
+            "1.25" => 1.25,
+            "1.5" => 1.5,
+            _ => 1.0,
+        };
+        s.sync_appearance();
+        tx.instant();
+    })
+    .build(p, popups)
+}
+
+fn sidebar_width_picker(s: &AppState, p: Paint, popups: &mut Vec<El>) -> El {
+    let options = [
+        PickerOption::new("200", "200 px"),
+        PickerOption::new("220", "220 px"),
+        PickerOption::new("240", "240 px"),
+        PickerOption::new("260", "260 px"),
+    ];
+    let selected = match s.settings.sidebar_width {
+        200 => "200",
+        240 => "240",
+        260 => "260",
+        _ => "220",
+    };
+    Picker::new(
+        "settings-sidebar-width-picker",
+        &options,
+        Some(selected),
+        &s.settings.sidebar_width_picker,
+        |s: &mut AppState| &mut s.settings.sidebar_width_picker,
+    )
+    .style(PickerStyle::Field)
+    .label("侧栏宽度")
+    .width(120.0)
+    .on_choose(|s: &mut AppState, id, tx: &mut Tx| {
+        if let Ok(w) = id.parse::<u32>() {
+            s.settings.sidebar_width = w;
+        }
+        tx.instant();
+    })
+    .build(p, popups)
+}
+
+fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
+    let sec = s.settings.active_section;
+    let subtitle = match sec {
+        Section::General => "会话恢复、窗口关闭行为与应用更新",
+        Section::Appearance => "自定义主题、密度、缩放与布局，所有外观更改立即生效",
+        Section::Terminal => "等宽字体、光标样式与滚动缓冲配置",
+        Section::Ssh => "密钥、known_hosts 策略、Keepalive 与 Agent 转发",
+        Section::Transfer => "SFTP 并发、ZMODEM 开关与默认下载行为",
+        Section::Shortcuts => "全局与标签页快捷键（只读）",
+        Section::About => "版本、构建信息与组件来源",
+    };
+    let body = col()
+        .key("settings-content-body")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .pl(16.0)
+        .pr(4.0)
+        .gap(10.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(sec.title())
+                        .key("settings-content-title")
+                        .role("heading")
+                        .font(p.strong())
+                        .color(p.text()),
+                )
+                .child(
+                    text(subtitle)
+                        .key("settings-content-subtitle")
+                        .font(p.meta())
+                        .color(p.muted()),
+                ),
+        );
+
+    let section = match sec {
+        Section::Appearance => {
+            let theme_labels = ["浅色", "深色", "跟随系统"];
+            let theme_seg = Segmented::new(
+                "settings-theme-seg",
+                &theme_labels,
+                Some(s.settings.theme.index()),
+            )
+            .label("主题")
+            .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                s.settings.theme = ThemeMode::from_index(idx);
+                s.sync_appearance();
+                tx.instant();
+            })
+            .build(p);
+
+            let density_labels = theme::density_labels();
+            let density_seg = Segmented::new(
+                "settings-density-seg",
+                &density_labels,
+                Some(theme::density_index(s.settings.density)),
+            )
+            .label("密度")
+            .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                s.settings.density = theme::density_from_index(idx);
+                s.sync_appearance();
+                tx.instant();
+            })
+            .build(p);
+
+            let theme_card = SettingsSection::new("settings-theme-card", "主题与密度")
+                .row(
+                    SettingsRow::new("row-theme", "主题")
+                        .control(theme_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-density", "密度")
+                        .control(density_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-scale", "界面缩放")
+                        .control(scale_picker(s, p, popups))
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-statusbar", "显示状态栏")
+                        .switch(s.settings.show_status_bar, |s: &mut AppState, on| {
+                            s.settings.show_status_bar = on;
+                        })
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-frosted", "毛玻璃侧栏")
+                        .switch(s.settings.frosted_sidebar, |s: &mut AppState, on| {
+                            s.settings.frosted_sidebar = on;
+                        })
+                        .build(p),
+                )
+                .build(p);
+
+            let layout_card = SettingsSection::new("settings-layout-card", "布局")
+                .row(
+                    SettingsRow::new("row-sidebar-width", "侧栏宽度")
+                        .control(sidebar_width_picker(s, p, popups))
+                        .build(p),
+                )
+                .build(p);
+
+            return body.child(theme_card).child(layout_card);
+        }
+        Section::General => SettingsSection::new("settings-general-card", "启动与会话")
+            .row(
+                SettingsRow::new("row-restore-session", "启动时恢复上次会话")
+                    .switch(s.settings.restore_session, |s: &mut AppState, on| {
+                        s.settings.restore_session = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-check-updates", "自动检查更新")
+                    .switch(s.settings.check_updates, |s: &mut AppState, on| {
+                        s.settings.check_updates = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-close-behavior", "关闭行为")
+                    .description("关闭最后一个标签页时的动作")
+                    .control(text("保留窗口并显示空态").font(p.meta()).color(p.muted()))
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-default-shell", "默认 shell")
+                    .control(
+                        text("由远端 SSH 服务器决定")
+                            .font(p.meta())
+                            .color(p.muted()),
+                    )
+                    .build(p),
+            )
+            .build(p),
+        Section::Terminal => {
+            let cursor_labels = ["块", "线", "下划线"];
+            let cursor_seg = Segmented::new(
+                "settings-cursor-seg",
+                &cursor_labels,
+                Some(s.settings.cursor_shape_idx),
+            )
+            .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                s.settings.cursor_shape_idx = idx.min(2);
+                tx.instant();
+            })
+            .build(p);
+            SettingsSection::new("settings-terminal-card", "终端显示")
+                .row(
+                    SettingsRow::new("row-font-family", "字体族")
+                        .description(theme::MONO_STACK)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-font-size", "字号 / 行高")
+                        .control(
+                            text(format!(
+                                "{:.0} pt / {}",
+                                s.settings.font_size,
+                                theme::CELL_H
+                            ))
+                            .font(p.meta())
+                            .color(p.muted()),
+                        )
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-cursor-style", "光标样式")
+                        .control(cursor_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-cursor-blink", "光标闪烁")
+                        .switch(s.settings.cursor_blink, |s: &mut AppState, on| {
+                            s.settings.cursor_blink = on;
+                        })
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-scrollback", "滚动缓冲行数")
+                        .control(
+                            text(s.settings.scrollback_lines.to_string())
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-color-scheme", "配色方案")
+                        .control(text("Tokyo Night").font(p.meta()).color(p.muted()))
+                        .build(p),
+                )
+                .build(p)
+        }
+        Section::Ssh => SettingsSection::new("settings-ssh-card", "SSH 默认项")
+            .row(
+                SettingsRow::new("row-key-path", "默认密钥路径")
+                    .control(text("~/.ssh/id_ed25519").font(p.meta()).color(p.muted()))
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-known-hosts", "known_hosts 策略")
+                    .description("严格校验将在后续接入 known_hosts 存储")
+                    .switch(s.settings.strict_host_key, |s: &mut AppState, on| {
+                        s.settings.strict_host_key = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-keepalive", "Keepalive 间隔")
+                    .switch(s.settings.keepalive, |s: &mut AppState, on| {
+                        s.settings.keepalive = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-default-port", "默认端口")
+                    .control(text("22").font(p.meta()).color(p.muted()))
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-agent-forward", "Agent 转发")
+                    .switch(s.settings.agent_forwarding, |s: &mut AppState, on| {
+                        s.settings.agent_forwarding = on;
+                    })
+                    .build(p),
+            )
+            .build(p),
+        Section::Transfer => {
+            let conc_labels = ["1", "2", "3", "4"];
+            let conc_idx = (s.settings.sftp_concurrency.clamp(1, 4) - 1) as usize;
+            let conc_seg = Segmented::new("settings-conc-seg", &conc_labels, Some(conc_idx))
+                .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                    s.settings.sftp_concurrency = (idx + 1) as u32;
+                    tx.instant();
+                })
+                .build(p);
+            SettingsSection::new("settings-transfer-card", "传输设置")
+                .row(
+                    SettingsRow::new("row-sftp-conc", "SFTP 并发数")
+                        .control(conc_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-zmodem-enabled", "启用 ZMODEM 自动嗅探")
+                        .switch(s.settings.zmodem_enabled, |s: &mut AppState, on| {
+                            s.settings.zmodem_enabled = on;
+                        })
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-download-dir", "默认下载目录")
+                        .control(text("~/Downloads").font(p.meta()).color(p.muted()))
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-overwrite", "覆盖策略")
+                        .control(text("每次询问").font(p.meta()).color(p.muted()))
+                        .build(p),
+                )
+                .build(p)
+        }
+        Section::Shortcuts => {
+            let primary = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            let pairs: [(&str, Vec<&str>); 7] = [
+                ("命令面板", vec![primary, "K"]),
+                ("新建连接", vec![primary, "T"]),
+                ("关闭当前标签页", vec![primary, "W"]),
+                ("打开设置", vec![primary, ","]),
+                ("切换侧栏", vec![primary, "B"]),
+                ("切换标签页 1–9", vec![primary, "1..9"]),
+                ("终端内换行/Tab", vec!["Tab"]),
+            ];
+            let mut card = SettingsSection::new("settings-shortcuts-card", "快捷键");
+            for (i, (label, keys)) in pairs.iter().enumerate() {
+                card = card.row(
+                    SettingsRow::new(format!("shortcut-row-{i}"), *label)
+                        .control(kbd(keys, p, pal))
+                        .build(p),
+                );
+            }
+            card.build(p)
+        }
+        Section::About => SettingsSection::new("settings-about-card", "关于 zzzterm")
+            .row(
+                SettingsRow::new("about-mark-row", "zzzterm")
+                    .description("基于 Rune + alacritty_terminal + russh 的 SSH 终端")
+                    .icon(&icons::TERMINAL)
+                    .control(
+                        StatusPill::new("运行中")
+                            .tone(Tone::Success)
+                            .dot(true)
+                            .build(p),
+                    )
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("about-version", "版本")
+                    .control(
+                        text(env!("CARGO_PKG_VERSION"))
+                            .font(p.meta())
+                            .color(p.muted()),
+                    )
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("about-rune", "Rune rev")
+                    .control(text("fe9b5cf").font(p.meta()).color(p.muted()))
+                    .build(p),
+            )
+            .build(p),
+    };
+
+    body.child(section)
+}
+
+pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
+    if !s.settings_open {
+        return;
+    }
+    let mut popups = Vec::new();
+
+    let mut nav_col = col()
+        .key("settings-nav")
+        .w(168.0)
+        .shrink()
+        .h_full()
+        .pr(4.0)
+        .gap(2.0);
+    for sec in Section::ALL {
+        let idx = sec.index();
+        let icon_glyph: &'static rune::Icon = match sec {
+            Section::General => &icons::SETTINGS_GEAR,
+            Section::Appearance => &icons::APPEARANCE,
+            Section::Terminal => &icons::TERMINAL,
+            Section::Ssh => &icons::SERVER,
+            Section::Transfer => &icons::DOWNLOAD,
+            Section::Shortcuts => &rune_kit::glyphs::KEYBOARD,
+            Section::About => &icons::INFO,
+        };
+        let item = NavItem::new(format!("settings-nav-{}", idx), icon_glyph, sec.title())
+            .selected(s.settings.active_section == sec)
+            .on_press(move |s: &mut AppState| {
+                s.settings.active_section = Section::from_index(idx);
+                s.settings.reset_confirm.disarm();
+            })
+            .build(p);
+        nav_col = nav_col.child(item);
+    }
+
+    let body_row = row()
+        .key("settings-body-row")
+        .w_full()
+        .items_stretch()
+        .child(nav_col)
+        .child(
+            el().key("settings-nav-divider")
+                .w(1.0)
+                .h_full()
+                .fill(pal.border)
+                .a11y_hidden(),
+        )
+        .child(content(s, p, pal, &mut popups));
+
+    let lead = text(format!(
+        "zzzterm {} · Rune {}",
+        env!("CARGO_PKG_VERSION"),
+        "fe9b5cf"
+    ))
+    .font(TextStyle::new(11.0, 400.0))
+    .color(pal.text_muted);
+
+    let reset = ConfirmButton::new(
+        "settings-reset",
+        "恢复默认",
+        s.settings.reset_confirm,
+        |s: &mut AppState| &mut s.settings.reset_confirm,
+    )
+    .confirm_label("确认恢复默认？")
+    .on_confirm(|s: &mut AppState, tx: &mut Tx| {
+        let sec = s.settings.active_section;
+        s.settings.reset_section(sec);
+        s.sync_appearance();
+        tx.instant();
+    })
+    .build(p);
+
+    let done = Button::new("完成")
+        .tone(ButtonTone::Primary)
+        .key("settings-done")
+        .on_press(|s: &mut AppState, tx: &mut Tx| match s.settings.persist() {
+            Ok(()) => {
+                s.settings_open = false;
+                tx.instant();
+            }
+            Err(e) => {
+                s.toasts
+                    .push(Toast::danger("设置保存失败").description(e), tx);
+                tx.instant();
+            }
+        })
+        .build(p);
+
+    let panel = ModalPanel::new("settings-panel", "⚙ 设置 — zzzterm", ModalWidth::Wide)
+        .icon(&icons::SETTINGS_GEAR, Tone::Accent)
+        .body(body_row)
+        .footer_lead(lead)
+        .button(reset)
+        .button(done)
+        .build(p)
+        .w(760.0)
+        .max_w(760.0)
+        .h(540.0);
+
+    ModalSheet::new("settings-sheet", panel)
+        .bounds(ScrimBounds::Window)
+        .click_outside(false)
+        .on_close(|s: &mut AppState| {
+            s.settings_open = false;
+            s.settings.reset_confirm.disarm();
+        })
+        .mount(p, layer);
+
+    layer.extend(popups);
+}
