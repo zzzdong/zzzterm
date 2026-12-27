@@ -202,11 +202,15 @@ fn phase3_real_lrzsz_zrqinit_zrinit_and_mutual_exclusion() {
     // ------------------------------------------------------------------
     // 2) Remote `rz` sends ZRINIT -> sniffer detects -> UI Offering -> upload via UI input.
     // ------------------------------------------------------------------
+    let uploaded_remote = rz_inbox.join("upload_via_zm.bin");
+    // In Docker the sshd runs as root while host tests run as an unprivileged user;
+    // `rz` may create the received file with 0600, so make it readable from the remote side.
     send_shell_cmd(
         &mut rt,
         &format!(
-            "cd {} && stty -icanon -echo -opost -ixon -icrnl; {rz_bin} -y; stty sane",
-            rz_inbox.display()
+            "cd {} && stty -icanon -echo -opost -ixon -icrnl; {rz_bin} -y; stty sane; chmod 644 {}",
+            rz_inbox.display(),
+            uploaded_remote.display()
         ),
     );
 
@@ -240,7 +244,6 @@ fn phase3_real_lrzsz_zrqinit_zrinit_and_mutual_exclusion() {
     rt.click("zmodem-send-btn");
     rt.frame(1.0 / 60.0);
 
-    let uploaded_remote = rz_inbox.join("upload_via_zm.bin");
     wait_until(
         &mut rt,
         Duration::from_secs(30),
@@ -253,14 +256,14 @@ fn phase3_real_lrzsz_zrqinit_zrinit_and_mutual_exclusion() {
             }) && uploaded_remote.exists()
         },
     );
+    // Wait until chmod completed and the full payload is readable by the host user.
     wait_until(
         &mut rt,
         Duration::from_secs(10),
-        "uploaded bytes fully flushed on remote",
+        "uploaded bytes fully flushed and readable on remote",
         |_s| {
-            std::fs::metadata(&uploaded_remote)
-                .map(|m| m.len() == 3 * 1024 * 1024)
-                .unwrap_or(false)
+            std::fs::File::open(&uploaded_remote).is_ok()
+                && std::fs::metadata(&uploaded_remote).is_ok_and(|m| m.len() == 3 * 1024 * 1024)
         },
     );
     assert_eq!(
