@@ -18,7 +18,7 @@ use rune::{
     App, AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, Runtime, TextEdit, Tx, WindowOptions,
     col, row, text,
 };
-use rune_kit::{TextInput};
+use rune_kit::TextInput;
 use rune_theme_opencode::icons;
 
 use crate::model::{AppState, Section};
@@ -53,21 +53,16 @@ pub fn palette_items(s: &AppState) -> Vec<PaletteItem> {
         PaletteItem::new("cmd:toggle-sidebar", "切换侧栏显示", "视图")
             .keys(&[shell::PRIMARY_LABEL, "B"]),
         PaletteItem::new("cmd:toggle-sftp", "切换 SFTP 面板", "视图"),
-        PaletteItem::new("cmd:local-shell", "新建本地终端", "操作")
-            .icon(&icons::TERMINAL),
-        PaletteItem::new("cmd:split", "切换当前标签分屏", "视图")
-            .icon(&icons::SPLIT),
+        PaletteItem::new("cmd:local-shell", "新建本地终端", "操作").icon(&icons::TERMINAL),
+        PaletteItem::new("cmd:split", "切换当前标签分屏", "视图").icon(&icons::SPLIT),
         PaletteItem::new("cmd:split-focus", "切换分屏焦点", "视图"),
         PaletteItem::new("cmd:search", "在当前终端中查找", "操作")
             .keys(&[shell::PRIMARY_LABEL, "F"]),
-        PaletteItem::new("cmd:new-folder", "新建文件夹", "主机")
-            .icon(&icons::FOLDER),
+        PaletteItem::new("cmd:new-folder", "新建文件夹", "主机").icon(&icons::FOLDER),
         PaletteItem::new("cmd:import-ssh-config", "从 SSH 配置导入主机", "主机")
             .icon(&icons::SERVER),
-        PaletteItem::new("cmd:export-workspace", "导出工作区 JSON", "主机")
-            .icon(&icons::DOWNLOAD),
-        PaletteItem::new("cmd:reconnect", "重连当前标签页", "连接")
-            .icon(&icons::TERMINAL),
+        PaletteItem::new("cmd:export-workspace", "导出工作区 JSON", "主机").icon(&icons::DOWNLOAD),
+        PaletteItem::new("cmd:reconnect", "重连当前标签页", "连接").icon(&icons::TERMINAL),
         PaletteItem::new("cmd:close-tab", "关闭当前标签页", "操作")
             .keys(&[shell::PRIMARY_LABEL, "W"]),
     ]);
@@ -471,12 +466,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(
-                        text("查找")
-                            .font(p.meta())
-                            .color(pal.text_muted)
-                            .w(24.0),
-                    )
+                    .child(text("查找").font(p.meta()).color(pal.text_muted).w(24.0))
                     .child(
                         TextInput::new(&s.search_edit)
                             .placeholder("输入查找内容…")
@@ -486,21 +476,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                                 s.search_active(q);
                                 &mut s.search_edit
                             })
-                            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-                                match ev.key {
-                                    Key::Enter => {
-                                        s.search_step(!ev.mods.shift);
-                                        tx.instant();
-                                        true
-                                    }
-                                    Key::Escape => {
-                                        s.search_open = false;
-                                        s.clear_active_search();
-                                        tx.instant();
-                                        true
-                                    }
-                                    _ => false,
+                            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| match ev
+                                .key
+                            {
+                                Key::Enter => {
+                                    s.search_step(!ev.mods.shift);
+                                    tx.instant();
+                                    true
                                 }
+                                Key::Escape => {
+                                    s.search_open = false;
+                                    s.clear_active_search();
+                                    tx.instant();
+                                    true
+                                }
+                                _ => false,
                             })
                             .build(p.k),
                     )
@@ -547,7 +537,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             })
                             .build(p),
                     ),
-        );
+            );
         layer.push(search_overlay);
     }
 

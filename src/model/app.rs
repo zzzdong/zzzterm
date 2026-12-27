@@ -14,10 +14,10 @@ use crate::zmodem::{ZmInitKind, ZmTransportEvent};
 use super::dialogs::*;
 use super::form::*;
 use super::hosts::*;
-use super::sftp::*;
 use super::settings::*;
+use super::sftp::*;
 use super::terminal::{
-    TermHandle, TabState, apply_term_style, local_username, now_unix, valid_sftp_name,
+    TabState, TermHandle, apply_term_style, local_username, now_unix, valid_sftp_name,
 };
 
 pub struct MainState {
@@ -38,7 +38,6 @@ pub struct MainState {
     /// Current drag-over target for hover feedback (None when not dragging over sidebar).
     pub drag_target: Option<DragTarget>,
 }
-
 
 pub struct AppState {
     pub main: MainState,
@@ -86,12 +85,7 @@ impl AppState {
                 }
                 (ws.hosts, ws.folders, ws.next_host_id, ws.next_folder_id)
             }
-            None => (
-                Self::seed_hosts(),
-                Self::seed_folders(),
-                100,
-                1002,
-            ),
+            None => (Self::seed_hosts(), Self::seed_folders(), 100, 1002),
         };
         let mut main = MainState {
             hosts,
@@ -342,10 +336,7 @@ impl AppState {
 
     /// Returns hosts assigned to a given folder (None = root level).
     pub fn hosts_in_folder(hosts: &[HostEntry], folder_id: Option<HostId>) -> Vec<&HostEntry> {
-        hosts
-            .iter()
-            .filter(|h| h.folder_id == folder_id)
-            .collect()
+        hosts.iter().filter(|h| h.folder_id == folder_id).collect()
     }
 
     /// Returns sub-folders of a given folder (None = root level).
@@ -434,7 +425,11 @@ impl AppState {
         // Any direct host matches?
         if Self::hosts_in_folder(hosts, Some(folder_id))
             .iter()
-            .any(|h| h.name.to_lowercase().contains(q_str) || h.host.to_lowercase().contains(q_str) || h.username.to_lowercase().contains(q_str))
+            .any(|h| {
+                h.name.to_lowercase().contains(q_str)
+                    || h.host.to_lowercase().contains(q_str)
+                    || h.username.to_lowercase().contains(q_str)
+            })
         {
             return true;
         }
@@ -454,7 +449,9 @@ impl AppState {
         entries: &mut Vec<(SidebarTreeNode, usize)>,
     ) {
         for sub in Self::sub_folders(folders, Some(folder_id)) {
-            let children_match = q.as_ref().is_none_or(|_| Self::folder_matches_filter(sub.id, folders, hosts, q));
+            let children_match = q
+                .as_ref()
+                .is_none_or(|_| Self::folder_matches_filter(sub.id, folders, hosts, q));
             if q.is_some() && !children_match {
                 continue;
             }
@@ -564,7 +561,14 @@ impl AppState {
         let username_host = format!("{}@{}", parsed.username, parsed.host);
         let title = username_host.clone();
         let label = format!("{}@{}:{}", parsed.username, parsed.host, parsed.port);
-        let id = self.push_ssh_tab(target.clone(), title, label, username_host, Some(target), None);
+        let id = self.push_ssh_tab(
+            target.clone(),
+            title,
+            label,
+            username_host,
+            Some(target),
+            None,
+        );
         self.terminal_focused = true;
         Ok(id)
     }
@@ -993,9 +997,11 @@ impl AppState {
             }
         }
 
-        if self.main.selected_host.is_none_or(|h| {
-            self.main.hosts.iter().all(|x| x.id != h)
-        }) {
+        if self
+            .main
+            .selected_host
+            .is_none_or(|h| self.main.hosts.iter().all(|x| x.id != h))
+        {
             self.main.selected_host = None;
         }
         self.persist_workspace_quiet();
@@ -1080,7 +1086,11 @@ impl AppState {
             // Remove source and re-insert before target
             let host = self.main.hosts.remove(src_idx);
             // Adjust target index if source was before target
-            let insert_idx = if src_idx < target_idx { target_idx - 1 } else { target_idx };
+            let insert_idx = if src_idx < target_idx {
+                target_idx - 1
+            } else {
+                target_idx
+            };
             self.main.hosts.insert(insert_idx, host);
             self.persist_workspace_quiet();
         } else {
@@ -1351,12 +1361,14 @@ impl AppState {
             self.next_tab_id += 1;
             let mut term = TermHandle::from_session(
                 new_session,
-                cols,
-                lines,
-                palette.text,
-                palette.bg,
-                &self.settings.font_family,
-                self.settings.scrollback_lines,
+                crate::vt::VtTermConfig::new(
+                    cols,
+                    lines,
+                    &self.settings.font_family,
+                    self.settings.scrollback_lines,
+                    palette.text,
+                    palette.bg,
+                ),
                 &self.waker_slot,
             );
             apply_term_style(&mut term, &self.settings, &palette);
@@ -1448,12 +1460,14 @@ impl AppState {
             let palette = self.resolve_palette();
             let mut right_term = TermHandle::from_session(
                 new_session,
-                cols,
-                lines,
-                palette.text,
-                palette.bg,
-                &self.settings.font_family,
-                self.settings.scrollback_lines,
+                crate::vt::VtTermConfig::new(
+                    cols,
+                    lines,
+                    &self.settings.font_family,
+                    self.settings.scrollback_lines,
+                    palette.text,
+                    palette.bg,
+                ),
                 &self.waker_slot,
             );
             apply_term_style(&mut right_term, &self.settings, &palette);
@@ -1485,9 +1499,7 @@ impl AppState {
     }
 
     pub fn selection_bg_color(&self) -> Color {
-        self.resolve_palette()
-            .accent
-            .alpha(0.28)
+        self.resolve_palette().accent.alpha(0.28)
     }
 
     pub fn select_all_tab(&mut self, tab_id: TabId) -> bool {
@@ -1894,9 +1906,7 @@ impl AppState {
         let mut added = 0usize;
         for h in parsed {
             let duplicate = self.main.hosts.iter().any(|existing| {
-                existing.host == h.host
-                    && existing.port == h.port
-                    && existing.username == h.user
+                existing.host == h.host && existing.port == h.port && existing.username == h.user
             });
             if duplicate {
                 continue;
@@ -2112,15 +2122,15 @@ impl AppState {
         let Some(name) = local.file_name().map(|s| s.to_string_lossy().to_string()) else {
             return;
         };
-        let Some((cwd, files, session_ready)) = self
-            .main
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .map(|t| {
+        let Some((cwd, files, session_ready)) =
+            self.main.tabs.iter().find(|t| t.id == tab_id).map(|t| {
                 (
                     t.sftp.cwd.clone(),
-                    t.sftp.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+                    t.sftp
+                        .files
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect::<Vec<_>>(),
                     t.term.session.is_some(),
                 )
             })
@@ -2235,10 +2245,7 @@ impl AppState {
             let names: Vec<String> = collisions.iter().map(|(n, _)| n.clone()).collect();
             self.confirm = Some(ConfirmDialog {
                 title: "覆盖本地文件".to_string(),
-                message: format!(
-                    "以下本地文件已存在：\n{}\n\n是否覆盖？",
-                    names.join("、")
-                ),
+                message: format!("以下本地文件已存在：\n{}\n\n是否覆盖？", names.join("、")),
                 confirm_label: "覆盖".to_string(),
                 action: ConfirmAction::OverwriteDownloads {
                     tab_id,
@@ -2581,10 +2588,7 @@ impl AppState {
     pub fn sftp_running_on_tab(&self, tab_id: TabId) -> bool {
         self.main.transfers.iter().any(|t| {
             t.tab_id == tab_id
-                && matches!(
-                    t.status,
-                    TransferStatus::Running | TransferStatus::Queued
-                )
+                && matches!(t.status, TransferStatus::Running | TransferStatus::Queued)
         })
     }
 
@@ -2859,17 +2863,22 @@ impl AppState {
             }
             SftpEvent::OperationOk { context } => {
                 let _ = context;
-                let target = self.main.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
-                    tab.sftp.error = None;
-                    let session = tab.term.session.as_ref()?;
-                    let path = if tab.sftp.cwd.is_empty() {
-                        tab.sftp.home.clone()
-                    } else {
-                        tab.sftp.cwd.clone()
-                    };
-                    tab.sftp.loading = true;
-                    Some((session.sftp_tx.clone(), path))
-                });
+                let target = self
+                    .main
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|tab| {
+                        tab.sftp.error = None;
+                        let session = tab.term.session.as_ref()?;
+                        let path = if tab.sftp.cwd.is_empty() {
+                            tab.sftp.home.clone()
+                        } else {
+                            tab.sftp.cwd.clone()
+                        };
+                        tab.sftp.loading = true;
+                        Some((session.sftp_tx.clone(), path))
+                    });
                 if let Some((tx, path)) = target {
                     let _ = tx.send(SftpCommand::List { path });
                     return true;
@@ -2922,7 +2931,10 @@ impl AppState {
             }
             // Pump right pane if split
             if let Some(right) = &mut tab.term_right {
-                let mut right_conn = tab.conn_right.clone().unwrap_or(ConnectionStatus::Disconnected);
+                let mut right_conn = tab
+                    .conn_right
+                    .clone()
+                    .unwrap_or(ConnectionStatus::Disconnected);
                 if right.pump(&mut right_conn) {
                     changed = true;
                     pane_output = true;
@@ -2933,7 +2945,12 @@ impl AppState {
                 for ev in right.drain_zm() {
                     zm_events.push((tab.id, ev));
                 }
-                if right_conn != tab.conn_right.clone().unwrap_or(ConnectionStatus::Disconnected) {
+                if right_conn
+                    != tab
+                        .conn_right
+                        .clone()
+                        .unwrap_or(ConnectionStatus::Disconnected)
+                {
                     tab.conn_right = Some(right_conn.clone());
                     changed = true;
                 }
@@ -2942,16 +2959,20 @@ impl AppState {
                     match &result {
                         crate::known_hosts::HostKeyCheckResult::Added { fingerprint } => {
                             self.toasts.push(
-                                anomaly_rune_ui::Toast::warning("主机密钥已添加")
-                                    .description(format!(
+                                anomaly_rune_ui::Toast::warning("主机密钥已添加").description(
+                                    format!(
                                         "右侧窗格 {} 的主机密钥 ({}) 保存到 known_hosts",
                                         tab.target_label, fingerprint
-                                    )),
+                                    ),
+                                ),
                                 tx,
                             );
                             changed = true;
                         }
-                        crate::known_hosts::HostKeyCheckResult::RejectedMismatch { fingerprint, saved_fingerprints } => {
+                        crate::known_hosts::HostKeyCheckResult::RejectedMismatch {
+                            fingerprint,
+                            saved_fingerprints,
+                        } => {
                             self.toasts.push(
                                 anomaly_rune_ui::Toast::danger("右侧窗格主机密钥不匹配")
                                     .description(format!(
@@ -2986,11 +3007,10 @@ impl AppState {
                 match &result {
                     crate::known_hosts::HostKeyCheckResult::Added { fingerprint } => {
                         self.toasts.push(
-                            anomaly_rune_ui::Toast::warning("主机密钥已添加")
-                                .description(format!(
-                                    "已将 {} 的主机密钥 ({}) 保存到 known_hosts",
-                                    tab.target_label, fingerprint
-                                )),
+                            anomaly_rune_ui::Toast::warning("主机密钥已添加").description(format!(
+                                "已将 {} 的主机密钥 ({}) 保存到 known_hosts",
+                                tab.target_label, fingerprint
+                            )),
                             tx,
                         );
                         changed = true;
@@ -2998,7 +3018,10 @@ impl AppState {
                     crate::known_hosts::HostKeyCheckResult::Accepted { .. } => {
                         // Known host: silently accepted, no UI needed.
                     }
-                    crate::known_hosts::HostKeyCheckResult::RejectedMismatch { fingerprint, saved_fingerprints } => {
+                    crate::known_hosts::HostKeyCheckResult::RejectedMismatch {
+                        fingerprint,
+                        saved_fingerprints,
+                    } => {
                         self.toasts.push(
                             anomaly_rune_ui::Toast::danger("主机密钥不匹配")
                                 .description(format!(
@@ -3340,7 +3363,11 @@ mod tests {
         }
         assert!(s.save_new_connection(false));
         assert!(s.new_conn.is_none());
-        assert_eq!(s.main.hosts.len(), initial_count, "edit must not add a host");
+        assert_eq!(
+            s.main.hosts.len(),
+            initial_count,
+            "edit must not add a host"
+        );
         let h = s.main.hosts.iter().find(|h| h.id == hid).unwrap();
         assert_eq!(h.name, "edited-name");
         assert_eq!(h.host, "192.0.2.55");
@@ -3486,10 +3513,24 @@ mod tests {
         s.main.tabs.push(tab);
         s.main.active_tab = Some(1);
 
-        assert!(s.active_tab().unwrap().focused_term().text_lines.iter().any(|l| l.contains("left only")));
+        assert!(
+            s.active_tab()
+                .unwrap()
+                .focused_term()
+                .text_lines
+                .iter()
+                .any(|l| l.contains("left only"))
+        );
         assert!(s.toggle_split_focus());
         assert!(s.active_tab().unwrap().focus_right);
-        assert!(s.active_tab().unwrap().focused_term().text_lines.iter().any(|l| l.contains("right text")));
+        assert!(
+            s.active_tab()
+                .unwrap()
+                .focused_term()
+                .text_lines
+                .iter()
+                .any(|l| l.contains("right text"))
+        );
         assert!(s.toggle_split_focus());
         assert!(!s.active_tab().unwrap().focus_right);
 
@@ -3635,9 +3676,23 @@ mod tests {
     #[test]
     fn sidebar_tree_can_sort_by_recent_usage() {
         let mut hosts = vec![
-            HostEntry { id: 1, name: "a".into(), ..HostEntry::default() },
-            HostEntry { id: 2, name: "b".into(), last_used: 300, ..HostEntry::default() },
-            HostEntry { id: 3, name: "c".into(), last_used: 100, ..HostEntry::default() },
+            HostEntry {
+                id: 1,
+                name: "a".into(),
+                ..HostEntry::default()
+            },
+            HostEntry {
+                id: 2,
+                name: "b".into(),
+                last_used: 300,
+                ..HostEntry::default()
+            },
+            HostEntry {
+                id: 3,
+                name: "c".into(),
+                last_used: 100,
+                ..HostEntry::default()
+            },
         ];
         let tree = AppState::build_sidebar_tree_sorted(&[], &hosts, None, true);
         let ids: Vec<u64> = tree
@@ -3660,7 +3715,10 @@ mod tests {
         hosts.clear();
     }
 
-    fn sftp_test_tab(s: &mut AppState, name: &str) -> (TabId, tokio::sync::mpsc::UnboundedReceiver<SftpCommand>) {
+    fn sftp_test_tab(
+        s: &mut AppState,
+        name: &str,
+    ) -> (TabId, tokio::sync::mpsc::UnboundedReceiver<SftpCommand>) {
         let id = s.open_offline_tab(name, "test", b"");
         let (handle, _cmd_rx, sftp_rx) = crate::transport::test_session_handle();
         if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
@@ -3679,23 +3737,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..4 {
-            s.sftp_download_named(
-                &format!("f{i}.txt"),
-                dir.join(format!("f{i}.txt")),
-            );
+            s.sftp_download_named(&format!("f{i}.txt"), dir.join(format!("f{i}.txt")));
         }
         let counts = |s: &AppState, st: &TransferStatus| {
-            s.main
-                .transfers
-                .iter()
-                .filter(|t| &t.status == st)
-                .count()
+            s.main.transfers.iter().filter(|t| &t.status == st).count()
         };
         assert_eq!(counts(&s, &TransferStatus::Running), 2);
         assert_eq!(counts(&s, &TransferStatus::Queued), 2);
         assert!(sftp_rx.try_recv().is_ok());
         assert!(sftp_rx.try_recv().is_ok());
-        assert!(sftp_rx.try_recv().is_err(), "only concurrency-limit commands sent");
+        assert!(
+            sftp_rx.try_recv().is_err(),
+            "only concurrency-limit commands sent"
+        );
 
         let first_done = s
             .main
@@ -3708,7 +3762,10 @@ mod tests {
         assert!(s.apply_sftp_event(id, SftpEvent::Done { id: first_done }, &mut tx));
         assert_eq!(counts(&s, &TransferStatus::Running), 2);
         assert_eq!(counts(&s, &TransferStatus::Queued), 1);
-        assert!(sftp_rx.try_recv().is_ok(), "next queued transfer dispatched");
+        assert!(
+            sftp_rx.try_recv().is_ok(),
+            "next queued transfer dispatched"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3716,7 +3773,8 @@ mod tests {
     fn sftp_overwrite_policy_skip_ask_confirm_and_overwrite() {
         let mut s = fresh_state("sftp-overwrite");
         let (_id, mut sftp_rx) = sftp_test_tab(&mut s, "overwrite");
-        let dir = std::env::temp_dir().join(format!("zzzterm-sftp-overwrite-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zzzterm-sftp-overwrite-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("existing.txt");
@@ -3726,7 +3784,13 @@ mod tests {
         s.sftp_download_named("existing.txt", local.clone());
         assert!(s.main.transfers.is_empty());
         assert!(
-            s.active_tab().unwrap().sftp.error.as_deref().unwrap_or("").contains("跳过")
+            s.active_tab()
+                .unwrap()
+                .sftp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("跳过")
         );
 
         s.settings.overwrite_policy = OverwritePolicy::Ask;
@@ -3787,8 +3851,16 @@ mod tests {
             other => panic!("expected Rename, got {other:?}"),
         }
         s.main.tabs[0].sftp.files = vec![
-            FileEntry { kind: FileKind::File, name: "a.txt".into(), meta: "1 B".into() },
-            FileEntry { kind: FileKind::Dir, name: "old".into(), meta: "目录".into() },
+            FileEntry {
+                kind: FileKind::File,
+                name: "a.txt".into(),
+                meta: "1 B".into(),
+            },
+            FileEntry {
+                kind: FileKind::Dir,
+                name: "old".into(),
+                meta: "目录".into(),
+            },
         ];
         s.main.tabs[0].sftp.selected = vec![0, 1];
         s.sftp_delete_selected();
@@ -3805,13 +3877,18 @@ mod tests {
         }
         assert_eq!(
             removed,
-            vec![("/remote/a.txt".to_string(), false), ("/remote/old".to_string(), true)]
+            vec![
+                ("/remote/a.txt".to_string(), false),
+                ("/remote/old".to_string(), true)
+            ]
         );
         // OperationOk triggers a directory refresh.
         let mut tx = Tx::default();
         assert!(s.apply_sftp_event(
             id,
-            SftpEvent::OperationOk { context: "mkdir".into() },
+            SftpEvent::OperationOk {
+                context: "mkdir".into()
+            },
             &mut tx
         ));
         match sftp_rx.try_recv() {

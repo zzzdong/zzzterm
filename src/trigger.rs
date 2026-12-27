@@ -92,7 +92,9 @@ impl CompiledTrigger {
                 result.send_input = bytes;
             }
             if self.trigger.notify {
-                result.notifications.push(format!("触发器命中：{}", self.trigger.name));
+                result
+                    .notifications
+                    .push(format!("触发器命中：{}", self.trigger.name));
             }
         }
         result
@@ -160,7 +162,7 @@ impl TriggerEngine {
 }
 
 /// Macro: a named sequence of keystrokes that can be replayed into a tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Macro {
     pub name: String,
     /// Keystroke sequence as raw bytes (e.g. "ls\r").
@@ -169,33 +171,13 @@ pub struct Macro {
     pub delay_ms: u32,
 }
 
-impl Default for Macro {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            bytes: Vec::new(),
-            delay_ms: 0,
-        }
-    }
-}
-
 /// Script: a sequence of macros executed in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Script {
     pub name: String,
     pub macros: Vec<Macro>,
     /// If true, the script loops indefinitely.
     pub loop_forever: bool,
-}
-
-impl Default for Script {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            macros: Vec::new(),
-            loop_forever: false,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -219,10 +201,7 @@ mod tests {
             .unwrap();
 
         let result = engine.scan("login: admin\r\nPassword: ");
-        assert_eq!(
-            String::from_utf8_lossy(&result.send_input),
-            "s3cr3t\r"
-        );
+        assert_eq!(String::from_utf8_lossy(&result.send_input), "s3cr3t\r");
         assert_eq!(result.notifications.len(), 1);
         assert_eq!(engine.triggers()[0].hits, 1);
     }
@@ -274,17 +253,19 @@ mod tests {
     #[test]
     fn invalid_regex_rejected() {
         let mut engine = TriggerEngine::new();
-        assert!(engine
-            .add(Trigger {
-                name: "bad".to_string(),
-                pattern: "[".to_string(),
-                enabled: true,
-                auto_send: None,
-                auto_send_newline: false,
-                notify: false,
-                max_hits: None,
-                hits: 0,
-            })
-            .is_err());
+        assert!(
+            engine
+                .add(Trigger {
+                    name: "bad".to_string(),
+                    pattern: "[".to_string(),
+                    enabled: true,
+                    auto_send: None,
+                    auto_send_newline: false,
+                    notify: false,
+                    max_hits: None,
+                    hits: 0,
+                })
+                .is_err()
+        );
     }
 }

@@ -262,7 +262,13 @@ impl NewConnectionForm {
             port_forwards: if self.port_forward.text.trim().is_empty() {
                 Vec::new()
             } else {
-                self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                self.port_forward
+                    .text
+                    .trim()
+                    .split(';')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
             },
             startup_command: (!self.startup_command.text.trim().is_empty())
                 .then(|| self.startup_command.text.trim().to_string()),
@@ -314,7 +320,13 @@ impl NewConnectionForm {
             port_forwards: if self.port_forward.text.trim().is_empty() {
                 Vec::new()
             } else {
-                self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                self.port_forward
+                    .text
+                    .trim()
+                    .split(';')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
             },
             keepalive: self.keepalive,
             accept_unknown_host: self.accept_unknown_host,
@@ -329,4 +341,3 @@ impl Default for NewConnectionForm {
         Self::new()
     }
 }
-

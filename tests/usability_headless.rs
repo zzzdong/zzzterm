@@ -4,9 +4,7 @@
 
 use rune::{Key, KeyEvent, Mods, TextEdit, WheelEvent};
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{
-    AppState, ConfirmAction, ConfirmDialog, ConnectionStatus, SettingsState,
-};
+use zzzterm::model::{AppState, ConfirmAction, ConfirmDialog, ConnectionStatus, SettingsState};
 use zzzterm::ui;
 
 fn isolate_config(test_name: &str) -> std::path::PathBuf {
@@ -62,7 +60,11 @@ fn quick_connect_input_opens_ephemeral_tab() {
         },
     );
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.main.tabs.len(), 1, "Enter opens a quick-connect tab");
+    assert_eq!(
+        rt.state.main.tabs.len(),
+        1,
+        "Enter opens a quick-connect tab"
+    );
     let tab = &rt.state.main.tabs[0];
     assert_eq!(tab.title, "alice@127.0.0.1");
     assert_eq!(tab.host_id, None, "quick connect does not save a host");
@@ -94,7 +96,11 @@ fn reconnect_banner_and_confirm_modal_ui() {
     assert!(
         matches!(
             rt.state.active_tab().map(|t| &t.conn),
-            Some(ConnectionStatus::Connecting | ConnectionStatus::Error(_) | ConnectionStatus::Connected)
+            Some(
+                ConnectionStatus::Connecting
+                    | ConnectionStatus::Error(_)
+                    | ConnectionStatus::Connected
+            )
         ),
         "clicking reconnect starts a new connection"
     );
@@ -144,7 +150,11 @@ fn scrollbar_is_visible_and_click_jumps_to_top() {
         .into_iter()
         .find(|e| e.key.as_deref() == Some("terminal-scrollbar"))
         .expect("scrollbar element rendered");
-    assert!(sb.rect[2] > 0.0 && sb.rect[3] > 20.0, "visible scrollbar: {:?}", sb.rect);
+    assert!(
+        sb.rect[2] > 0.0 && sb.rect[3] > 20.0,
+        "visible scrollbar: {:?}",
+        sb.rect
+    );
     let x = sb.rect[0] + sb.rect[2] * 0.5;
     let y = sb.rect[1] + 3.0;
     rt.pointer_move(x, y);
@@ -153,7 +163,10 @@ fn scrollbar_is_visible_and_click_jumps_to_top() {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     let offset = rt.state.active_tab().unwrap().term.vt.display_offset();
-    assert!(offset > 50, "clicking near the top jumps to history top, got {offset}");
+    assert!(
+        offset > 50,
+        "clicking near the top jumps to history top, got {offset}"
+    );
     render_cpu_png(&mut rt, (1280, 800), dir.join("usability_scrollbar.png")).unwrap();
 }
 
@@ -168,7 +181,11 @@ fn settings_sections_expose_p1_options() {
     rt.frame(1.0 / 60.0);
     rt.click("settings-nav-0");
     rt.frame(1.0 / 60.0);
-    for key in ["row-sort-recent", "row-export-secrets", "settings-export-workspace"] {
+    for key in [
+        "row-sort-recent",
+        "row-export-secrets",
+        "settings-export-workspace",
+    ] {
         assert!(rt.find(key).is_some(), "general setting {key}");
     }
     rt.click("settings-nav-3");
@@ -207,7 +224,12 @@ fn folder_prompt_creates_folder_and_persists() {
     assert!(rt.state.prompt.is_some(), "folder button opens the prompt");
     assert!(rt.find("prompt-panel").is_some());
     assert!(rt.find("prompt-input").is_some());
-    render_cpu_png(&mut rt, (1280, 800), dir.join("usability_folder_prompt.png")).unwrap();
+    render_cpu_png(
+        &mut rt,
+        (1280, 800),
+        dir.join("usability_folder_prompt.png"),
+    )
+    .unwrap();
 
     rt.click("prompt-input");
     type_str(&mut rt, "ops-team");
@@ -330,7 +352,10 @@ fn wheel_scrolls_scrollback_and_search_overlay_jumps() {
     rt.wheel_event(WheelEvent::new(0.0, 60.0).at(x, y));
     rt.frame(1.0 / 60.0);
     let offset = rt.state.active_tab().unwrap().term.vt.display_offset();
-    assert!(offset > 0, "wheel down/up should scroll history, got offset {offset}");
+    assert!(
+        offset > 0,
+        "wheel down/up should scroll history, got offset {offset}"
+    );
 
     // Typing into the terminal returns the viewport to the bottom.
     rt.click("terminal-surface");
@@ -359,7 +384,12 @@ fn wheel_scrolls_scrollback_and_search_overlay_jumps() {
         s.search_open = true;
     });
     rt.frame(1.0 / 60.0);
-    render_cpu_png(&mut rt, (1280, 800), dir.join("usability_search_overlay.png")).unwrap();
+    render_cpu_png(
+        &mut rt,
+        (1280, 800),
+        dir.join("usability_search_overlay.png"),
+    )
+    .unwrap();
     let tab = rt.state.active_tab().unwrap();
     assert_eq!(tab.search_matches.len(), 1, "history match found");
     assert!(

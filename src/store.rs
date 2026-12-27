@@ -218,7 +218,11 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
     let folder_id = parts[2].parse::<u64>().ok();
     let name = unescape_field(parts[3]);
     let host = unescape_field(parts[4]);
-    let port = parts[5].parse::<u16>().ok().filter(|p| *p != 0).unwrap_or(22);
+    let port = parts[5]
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .unwrap_or(22);
     let username = unescape_field(parts[6]);
     let auth = auth_from_idx(parts[7].parse::<u8>().unwrap_or(0));
     let password = unescape_field(parts[8]);
@@ -227,7 +231,11 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
     let favorite = parse_bool(parts[11]);
     let recent = parse_bool(parts[12]);
     let jump_host = unescape_field(parts[13]);
-    let jump_port = parts[14].parse::<u16>().ok().filter(|p| *p != 0).unwrap_or(22);
+    let jump_port = parts[14]
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .unwrap_or(22);
     let jump_username = unescape_field(parts[15]);
     let jump_password = unescape_field(parts[16]);
     let proxy = opt_string(&unescape_field(parts[17]));
@@ -309,7 +317,12 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
                 escape_field(&j.username),
                 escape_field(&j.password),
             ),
-            None => (String::new(), "22".to_string(), String::new(), String::new()),
+            None => (
+                String::new(),
+                "22".to_string(),
+                String::new(),
+                String::new(),
+            ),
         };
         let forwards = h
             .port_forwards
@@ -404,7 +417,8 @@ pub fn save_session(data: &SessionData) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
-    std::fs::write(&path, encode_session(data)).map_err(|e| format!("write {}: {e}", path.display()))
+    std::fs::write(&path, encode_session(data))
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Loads the session file; returns `None` when missing or unreadable/malformed.
@@ -512,7 +526,9 @@ pub fn export_workspace_json(
             "    {{\"id\": {}, \"name\": {}, \"parent_id\": {}, \"expanded\": {}}}{}\n",
             f.id,
             json_str(&f.name),
-            f.parent_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            f.parent_id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
             json_bool(f.expanded),
             comma
         ));
@@ -538,12 +554,17 @@ pub fn export_workspace_json(
             format!("\"recent\": {}", json_bool(h.recent)),
             format!(
                 "\"folder_id\": {}",
-                h.folder_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+                h.folder_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into())
             ),
             format!("\"proxy\": {}", json_opt_str(h.proxy.as_deref())),
             format!("\"port_forwards\": [{}]", forwards.join(", ")),
             format!("\"keepalive\": {}", json_bool(h.keepalive)),
-            format!("\"accept_unknown_host\": {}", json_bool(h.accept_unknown_host)),
+            format!(
+                "\"accept_unknown_host\": {}",
+                json_bool(h.accept_unknown_host)
+            ),
             format!("\"startup_command\": {}", json_str(&h.startup_command)),
             format!("\"last_used\": {}", h.last_used),
         ];
@@ -580,7 +601,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("zzzterm-store-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zzzterm-store-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -689,7 +711,10 @@ mod tests {
             active: Some(1),
         };
         save_session(&data).unwrap();
-        assert_eq!(encode_session(&data), std::fs::read_to_string(session_path()).unwrap());
+        assert_eq!(
+            encode_session(&data),
+            std::fs::read_to_string(session_path()).unwrap()
+        );
         let loaded = load_session().unwrap();
         assert_eq!(loaded, data);
         set_config_dir_override(None);

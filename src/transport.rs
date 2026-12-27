@@ -20,7 +20,7 @@ use russh::{MethodKind, MethodSet};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 
 use crate::known_hosts::{
     HostKeyCheckResult, HostKeyPolicy, KnownHosts, key_fingerprint, server_key_parts,
@@ -551,7 +551,15 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
     Arc::new(config)
 }
 
-async fn open_client(target: &SshTarget) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
+async fn open_client(
+    target: &SshTarget,
+) -> Result<
+    (
+        client::Handle<SshClientHandler>,
+        Arc<Mutex<Option<HostKeyCheckResult>>>,
+    ),
+    String,
+> {
     let addr = format!("{}:{}", target.host, target.port);
     let check_result = Arc::new(Mutex::new(None));
     let handler = SshClientHandler {
@@ -566,7 +574,9 @@ async fn open_client(target: &SshTarget) -> Result<(client::Handle<SshClientHand
     let stream: tokio::net::TcpStream = if let Some(proxy) = &target.proxy {
         connect_through_proxy(proxy, target.host.as_str(), target.port).await?
     } else {
-        tokio::net::TcpStream::connect(&addr).await.map_err(|e| format!("connect {addr}: {e}"))?
+        tokio::net::TcpStream::connect(&addr)
+            .await
+            .map_err(|e| format!("connect {addr}: {e}"))?
     };
     tokio::time::timeout(
         Duration::from_secs(15),
@@ -591,7 +601,9 @@ async fn connect_through_proxy(
     } else if let Some(rest) = proxy.strip_prefix("http://") {
         ("http", rest)
     } else {
-        return Err(format!("unsupported proxy scheme: {proxy} (use socks5:// or http://)"));
+        return Err(format!(
+            "unsupported proxy scheme: {proxy} (use socks5:// or http://)"
+        ));
     };
     let proxy_stream = tokio::net::TcpStream::connect(proxy_host_port)
         .await
@@ -613,11 +625,17 @@ async fn socks5_handshake(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // 1. Greeting: version 5, 1 method, no-auth (0x00)
-    stream.write_all(&[0x05, 0x01, 0x00]).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| e.to_string())?;
     let mut buf = [0u8; 2];
-    stream.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| e.to_string())?;
     if buf[0] != 0x05 || buf[1] != 0x00 {
-        return Err(format!("socks5 greeting rejected: {:02x?}", &buf));
+        return Err(format!("socks5 greeting rejected: {:02x?}", buf));
     }
 
     // 2. Connect request: version 5, CMD=CONNECT (0x01), RSV=0x00, ATYP=DOMAINNAME (0x03)
@@ -636,9 +654,12 @@ async fn socks5_handshake(
     stream.write_all(&req).await.map_err(|e| e.to_string())?;
 
     let mut resp = [0u8; 4];
-    stream.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
+    stream
+        .read_exact(&mut resp)
+        .await
+        .map_err(|e| e.to_string())?;
     if resp[0] != 0x05 || resp[1] != 0x00 {
-        return Err(format!("socks5 connect rejected: {:02x?}", &resp));
+        return Err(format!("socks5 connect rejected: {:02x?}", resp));
     }
     // Skip the bound address (ATYP + addr + port)
     let atyp = resp[3];
@@ -648,14 +669,20 @@ async fn socks5_handshake(
             // Need to read length byte first; we already consumed 4 bytes but ATYP was the 4th.
             // We need to read the length byte then skip length+2.
             let mut len_buf = [0u8; 1];
-            stream.read_exact(&mut len_buf).await.map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|e| e.to_string())?;
             len_buf[0] as usize + 2
         }
         0x04 => 16, // IPv6
         _ => return Err(format!("socks5 unexpected ATYP: {atyp:02x}")),
     };
     let mut skip_buf = vec![0u8; skip];
-    stream.read_exact(&mut skip_buf).await.map_err(|e| e.to_string())?;
+    stream
+        .read_exact(&mut skip_buf)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(stream)
 }
@@ -671,7 +698,10 @@ async fn http_connect_handshake(
     let request = format!(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
 
     // Read response until we see \r\n\r\n
     let mut buf = Vec::new();
@@ -702,7 +732,13 @@ async fn open_client_via_stream<R>(
     target: &SshTarget,
     stream: R,
     label: &str,
-) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String>
+) -> Result<
+    (
+        client::Handle<SshClientHandler>,
+        Arc<Mutex<Option<HostKeyCheckResult>>>,
+    ),
+    String,
+>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -753,8 +789,8 @@ async fn auth_agent(
 ) -> Result<bool, String> {
     #[cfg(unix)]
     let mut agent: AgentClient<tokio::net::UnixStream> = {
-        let path = std::env::var("SSH_AUTH_SOCK")
-            .map_err(|e| format!("SSH_AUTH_SOCK not set: {e}"))?;
+        let path =
+            std::env::var("SSH_AUTH_SOCK").map_err(|e| format!("SSH_AUTH_SOCK not set: {e}"))?;
         let stream = tokio::net::UnixStream::connect(path)
             .await
             .map_err(|e| format!("ssh-agent connect (SSH_AUTH_SOCK): {e}"))?;
@@ -857,12 +893,19 @@ async fn connect_and_auth_chain(
     target: &SshTarget,
     keepalive: &mut Vec<client::Handle<SshClientHandler>>,
     depth: usize,
-) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
+) -> Result<
+    (
+        client::Handle<SshClientHandler>,
+        Arc<Mutex<Option<HostKeyCheckResult>>>,
+    ),
+    String,
+> {
     if depth > MAX_JUMP_DEPTH {
         return Err(format!("jump chain exceeds max depth ({MAX_JUMP_DEPTH})"));
     }
     if let Some(jump) = target.jump.as_deref() {
-        let (jh, _jump_check) = Box::pin(connect_and_auth_chain(jump, keepalive, depth + 1)).await?;
+        let (jh, _jump_check) =
+            Box::pin(connect_and_auth_chain(jump, keepalive, depth + 1)).await?;
         keepalive.push(jh);
         let jh_ref = keepalive.last().expect("just pushed jump handle");
         let label = format!("{}:{}", target.host, target.port);
@@ -873,7 +916,8 @@ async fn connect_and_auth_chain(
         .await
         .map_err(|_| format!("jump direct-tcpip to {label} timed out"))?
         .map_err(|e| format!("jump direct-tcpip to {label} failed: {e}"))?;
-        let (mut handle, check_result) = open_client_via_stream(target, ch.into_stream(), &label).await?;
+        let (mut handle, check_result) =
+            open_client_via_stream(target, ch.into_stream(), &label).await?;
         authenticate_non_interactive_on(&mut handle, target).await?;
         Ok((handle, check_result))
     } else {
@@ -946,7 +990,13 @@ async fn open_authenticated_terminal(
     wake_cb: &WakeCallback,
     keepalive: &mut Vec<client::Handle<SshClientHandler>>,
     depth: usize,
-) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
+) -> Result<
+    (
+        client::Handle<SshClientHandler>,
+        Arc<Mutex<Option<HostKeyCheckResult>>>,
+    ),
+    String,
+> {
     if depth > MAX_JUMP_DEPTH {
         return Err(format!("跳板机层级超过上限 ({MAX_JUMP_DEPTH})"));
     }
@@ -991,7 +1041,8 @@ async fn open_authenticated_terminal(
             format!("[经跳板机中转连接目标 {label}]\r\n"),
             wake_cb,
         );
-        let (mut handle, check_result) = open_client_via_stream(target, ch.into_stream(), &label).await?;
+        let (mut handle, check_result) =
+            open_client_via_stream(target, ch.into_stream(), &label).await?;
         authenticate_terminal_on(&mut handle, target, cmd_rx, event_tx, wake_cb).await?;
         Ok((handle, check_result))
     } else {
@@ -1450,7 +1501,9 @@ async fn run_session(
             Err(_) => {
                 emit(
                     event_tx,
-                    TransportEvent::Error(format!("invalid local port in forward spec: {forward_spec}")),
+                    TransportEvent::Error(format!(
+                        "invalid local port in forward spec: {forward_spec}"
+                    )),
                     wake_cb,
                 );
                 continue;
@@ -1462,7 +1515,9 @@ async fn run_session(
             Err(_) => {
                 emit(
                     event_tx,
-                    TransportEvent::Error(format!("invalid remote port in forward spec: {forward_spec}")),
+                    TransportEvent::Error(format!(
+                        "invalid remote port in forward spec: {forward_spec}"
+                    )),
                     wake_cb,
                 );
                 continue;
@@ -1487,7 +1542,7 @@ async fn run_session(
                 let _ = event_tx_listener.send(TransportEvent::Error(format!(
                     "port forward listener {local_port} stopped: {e}"
                 )));
-                let _ = notify(&wake_cb_listener);
+                notify(&wake_cb_listener);
             }
         });
     }
@@ -1578,8 +1633,8 @@ async fn run_port_forward_listener(
                                 match res {
                                     Ok(0) => break,
                                     Ok(n) => {
-                                        if let Err(_) = remote_writer.write_all(&local_buf[..n]).await { break; }
-                                        if let Err(_) = remote_writer.flush().await { break; }
+                                        if remote_writer.write_all(&local_buf[..n]).await.is_err() { break; }
+                                        if remote_writer.flush().await.is_err() { break; }
                                     }
                                     Err(_) => break,
                                 }
@@ -1589,8 +1644,8 @@ async fn run_port_forward_listener(
                                 match res {
                                     Ok(0) => break,
                                     Ok(n) => {
-                                        if let Err(_) = local_stream.write_all(&remote_buf[..n]).await { break; }
-                                        if let Err(_) = local_stream.flush().await { break; }
+                                        if local_stream.write_all(&remote_buf[..n]).await.is_err() { break; }
+                                        if local_stream.flush().await.is_err() { break; }
                                     }
                                     Err(_) => break,
                                 }

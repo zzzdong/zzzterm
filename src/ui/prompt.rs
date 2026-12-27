@@ -25,19 +25,21 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
             prompt.error = None;
             &mut prompt.edit
         })
-        .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
-            Key::Enter => {
-                s.confirm_prompt();
-                tx.instant();
-                true
-            }
-            Key::Escape => {
-                s.cancel_prompt();
-                tx.instant();
-                true
-            }
-            _ => false,
-        })
+        .on_key_preview(
+            |s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+                Key::Enter => {
+                    s.confirm_prompt();
+                    tx.instant();
+                    true
+                }
+                Key::Escape => {
+                    s.cancel_prompt();
+                    tx.instant();
+                    true
+                }
+                _ => false,
+            },
+        )
         .build(p.k)
         .key("prompt-input");
 

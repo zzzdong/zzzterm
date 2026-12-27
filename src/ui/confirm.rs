@@ -1,8 +1,6 @@
 //! Confirmation modal for destructive or overwrite actions (SFTP delete/overwrite).
 
-use anomaly_rune_ui::{
-    Button, ButtonTone, ModalPanel, ModalSheet, ModalWidth, Paint, ScrimBounds,
-};
+use anomaly_rune_ui::{Button, ButtonTone, ModalPanel, ModalSheet, ModalWidth, Paint, ScrimBounds};
 use rune::{El, Tx, col, text};
 use rune_theme_opencode::icons;
 
@@ -13,16 +11,12 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
     let Some(dialog) = s.confirm.as_ref() else {
         return;
     };
-    let body = col()
-        .key("confirm-body")
-        .w_full()
-        .gap(8.0)
-        .child(
-            text(dialog.message.clone())
-                .key("confirm-message")
-                .font(p.row_title())
-                .color(pal.text),
-        );
+    let body = col().key("confirm-body").w_full().gap(8.0).child(
+        text(dialog.message.clone())
+            .key("confirm-message")
+            .font(p.row_title())
+            .color(pal.text),
+    );
 
     let cancel = Button::new("取消")
         .key("confirm-cancel")

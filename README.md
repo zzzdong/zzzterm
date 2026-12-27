@@ -130,6 +130,12 @@ cargo check --offline
 cargo build --release --offline
 ```
 
+### Windows 发行包与 CI
+
+`.github/workflows/ci.yml` 在推送 `develop`/`main`、`v*` 标签、PR 与手动触发时执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 离线单元测试/无头 UI 测试，以及 Linux 隔离 sshd 端到端测试（`scripts/with-test-sshd.sh`）。
+
+`build-windows` 作业通过 `cargo build --release --locked` 生成便携发行包 `zzzterm-<version>-windows-x86_64.zip`（含 `zzzterm.exe`、`README.md`、`LICENSE`）与 `.sha256` 校验文件，并作为 workflow artifact 上传；推送 `v*` 标签时自动发布到 GitHub Release。
+
 ## 使用指南
 
 ### 基本操作

@@ -255,10 +255,9 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                                         )),
                                         tx,
                                     ),
-                                    Err(e) => s.toasts.push(
-                                        Toast::danger("导出工作区失败").description(e),
-                                        tx,
-                                    ),
+                                    Err(e) => s
+                                        .toasts
+                                        .push(Toast::danger("导出工作区失败").description(e), tx),
                                 };
                                 tx.instant();
                             })
@@ -323,7 +322,8 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                                 .placeholder(theme::MONO_STACK)
                                 .width(Some(0.0))
                                 .on_edit(|s: &mut AppState| {
-                                    s.settings.font_family = s.settings.font_family_edit.text.clone();
+                                    s.settings.font_family =
+                                        s.settings.font_family_edit.text.clone();
                                     s.sync_appearance();
                                     &mut s.settings.font_family_edit
                                 })
@@ -338,7 +338,8 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                                 .placeholder("14")
                                 .width(Some(120.0))
                                 .on_edit(|s: &mut AppState| {
-                                    if let Ok(f) = s.settings.font_size_edit.text.trim().parse::<f32>()
+                                    if let Ok(f) =
+                                        s.settings.font_size_edit.text.trim().parse::<f32>()
                                         && (1.0..=72.0).contains(&f)
                                     {
                                         s.settings.font_size = f;
@@ -371,13 +372,17 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 )
                 .row(
                     SettingsRow::new("row-scrollback", "滚动缓冲行数")
-                        .description(format!("当前 {} 行（实时生效）", s.settings.scrollback_lines))
+                        .description(format!(
+                            "当前 {} 行（实时生效）",
+                            s.settings.scrollback_lines
+                        ))
                         .control(
                             TextInput::new(&s.settings.scrollback_edit)
                                 .placeholder("5000")
                                 .width(Some(120.0))
                                 .on_edit(|s: &mut AppState| {
-                                    if let Ok(n) = s.settings.scrollback_edit.text.trim().parse::<u32>()
+                                    if let Ok(n) =
+                                        s.settings.scrollback_edit.text.trim().parse::<u32>()
                                         && (100..=100000).contains(&n)
                                     {
                                         s.settings.scrollback_lines = n;

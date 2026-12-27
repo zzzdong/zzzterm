@@ -484,26 +484,26 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
         },
         ModalWidth::Medium,
     )
-        .icon(&icons::TERMINAL, Tone::Accent)
-        .body(body(s, p, pal))
-        .footer_lead(lead)
-        .button(cancel)
-        .button(save_only)
-        .button(save_and_connect)
-        .close_button(|s: &mut AppState| {
-            let now = s.now;
-            if let Some(f) = &mut s.new_conn {
-                if f.is_dirty() {
-                    f.confirm_close = anomaly_rune_ui::ConfirmState::Armed {
-                        until: now + ARMED_SECS,
-                    };
-                } else {
-                    s.new_conn = None;
-                }
+    .icon(&icons::TERMINAL, Tone::Accent)
+    .body(body(s, p, pal))
+    .footer_lead(lead)
+    .button(cancel)
+    .button(save_only)
+    .button(save_and_connect)
+    .close_button(|s: &mut AppState| {
+        let now = s.now;
+        if let Some(f) = &mut s.new_conn {
+            if f.is_dirty() {
+                f.confirm_close = anomaly_rune_ui::ConfirmState::Armed {
+                    until: now + ARMED_SECS,
+                };
+            } else {
+                s.new_conn = None;
             }
-        })
-        .build(p)
-        .max_w(520.0);
+        }
+    })
+    .build(p)
+    .max_w(520.0);
 
     ModalSheet::new("new-connection-sheet", panel)
         .bounds(ScrimBounds::Window)

@@ -5,15 +5,15 @@ use anomaly_rune_ui::{
     Tone,
 };
 use rune::{
-    Color, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextStyle, Tx,
-    col, el, grid, icon, row, text,
+    Color, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextStyle, Tx, col, el, grid,
+    icon, row, text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::model::{
-    AppState, ConnectionStatus, DragItem, DragTarget, FileKind, FolderEntry, HostEntry,
-    HostStatus, TabId, TransferState, TransferStatus, ZmodemState, sftp_breadcrumbs,
+    AppState, ConnectionStatus, DragItem, DragTarget, FileKind, FolderEntry, HostEntry, HostStatus,
+    TabId, TransferState, TransferStatus, ZmodemState, sftp_breadcrumbs,
 };
 use crate::theme::{self, Palette};
 use rune::{DragPayload, PayloadHover, PayloadHoverPhase, PointerEvent};
@@ -79,8 +79,7 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
             MenuItem::new("toggle-split", "切换当前标签分屏")
                 .checked(s.active_tab().is_some_and(|t| t.split))
                 .into(),
-            MenuItem::new("toggle-split-focus", "切换分屏焦点")
-                .into(),
+            MenuItem::new("toggle-split-focus", "切换分屏焦点").into(),
             MenuItem::new("open-search", "终端查找…")
                 .shortcut(&[sc, "F"])
                 .into(),
@@ -403,7 +402,12 @@ fn host_item(
         .pl(indent + 10.0)
         .fill(drag_fill)
         .border_sides(
-            [0.0, 0.0, 0.0, if active || is_drag_target { 2.0 } else { 0.0 }],
+            [
+                0.0,
+                0.0,
+                0.0,
+                if active || is_drag_target { 2.0 } else { 0.0 },
+            ],
             if active || is_drag_target {
                 pal.accent
             } else {
@@ -426,10 +430,7 @@ fn host_item(
             let menu = PopupMenu::new()
                 .item(PopupItem::new("host-connect", "连接"))
                 .item(PopupItem::new("host-edit", "编辑"))
-                .item(
-                    PopupItem::new("host-disconnect", "断开连接")
-                        .enabled(can_disconnect),
-                )
+                .item(PopupItem::new("host-disconnect", "断开连接").enabled(can_disconnect))
                 .separator()
                 .item(PopupItem::new("host-delete", "删除").destructive(true));
             tx.popup_menu(
@@ -483,35 +484,42 @@ fn host_item(
                 false
             }
         })
-        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
-            if p.is::<DragItem>() {
-                let item = p.downcast_ref::<DragItem>().unwrap();
-                match item {
-                    DragItem::Host(src_id) => {
-                        // Reorder: move the dragged host to just before this host
-                        s.reorder_host_before(*src_id, id);
-                    }
-                    DragItem::Folder(src_id) => {
-                        // Move folder onto this host: move folder under this host's folder
-                        let target_folder = s.main.hosts.iter().find(|h| h.id == id).and_then(|h| h.folder_id);
-                        s.move_folder(*src_id, target_folder);
+        .on_payload_drop(
+            move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+                if p.is::<DragItem>() {
+                    let item = p.downcast_ref::<DragItem>().unwrap();
+                    match item {
+                        DragItem::Host(src_id) => {
+                            // Reorder: move the dragged host to just before this host
+                            s.reorder_host_before(*src_id, id);
+                        }
+                        DragItem::Folder(src_id) => {
+                            // Move folder onto this host: move folder under this host's folder
+                            let target_folder = s
+                                .main
+                                .hosts
+                                .iter()
+                                .find(|h| h.id == id)
+                                .and_then(|h| h.folder_id);
+                            s.move_folder(*src_id, target_folder);
+                        }
                     }
                 }
-            }
-            s.clear_drag_target();
-            tx.instant();
-        })
+                s.clear_drag_target();
+                tx.instant();
+            },
+        )
         // Hover feedback: set drag target when payload enters/moves over this host
-        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
-            match hover.phase() {
+        .on_payload_hover(
+            move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| match hover.phase() {
                 PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
                     s.set_drag_target(Some(DragTarget::Host(id)));
                 }
                 PayloadHoverPhase::Leave => {
                     s.clear_drag_target();
                 }
-            }
-        })
+            },
+        )
         .child(dot)
         .child(
             icon(&icons::SERVER, 13.0)
@@ -581,7 +589,12 @@ fn folder_item(
             pal.bg_dark.alpha(0.0)
         })
         .border_sides(
-            [0.0, 0.0, 0.0, if active || is_drag_target { 2.0 } else { 0.0 }],
+            [
+                0.0,
+                0.0,
+                0.0,
+                if active || is_drag_target { 2.0 } else { 0.0 },
+            ],
             if active || is_drag_target {
                 pal.accent
             } else {
@@ -600,10 +613,7 @@ fn folder_item(
                 .item(PopupItem::new("folder-rename", "重命名"))
                 .item(PopupItem::new("folder-new-sub", "新建子文件夹"))
                 .separator()
-                .item(
-                    PopupItem::new("folder-delete", "删除文件夹")
-                        .destructive(true),
-                );
+                .item(PopupItem::new("folder-delete", "删除文件夹").destructive(true));
             tx.popup_menu(
                 menu,
                 (p.x, p.y),
@@ -636,33 +646,35 @@ fn folder_item(
             }
         })
         // Hover feedback: set drag target when payload enters/moves over this folder
-        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
-            match hover.phase() {
+        .on_payload_hover(
+            move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| match hover.phase() {
                 PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
                     s.set_drag_target(Some(DragTarget::Folder(id)));
                 }
                 PayloadHoverPhase::Leave => {
                     s.clear_drag_target();
                 }
-            }
-        })
-        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
-            if p.is::<DragItem>() {
-                let item = p.downcast_ref::<DragItem>().unwrap();
-                match item {
-                    DragItem::Host(src_id) => {
-                        // Move host into this folder
-                        s.move_host_to_folder(*src_id, Some(id));
-                    }
-                    DragItem::Folder(src_id) => {
-                        // Move folder into this folder as a child
-                        s.move_folder(*src_id, Some(id));
+            },
+        )
+        .on_payload_drop(
+            move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+                if p.is::<DragItem>() {
+                    let item = p.downcast_ref::<DragItem>().unwrap();
+                    match item {
+                        DragItem::Host(src_id) => {
+                            // Move host into this folder
+                            s.move_host_to_folder(*src_id, Some(id));
+                        }
+                        DragItem::Folder(src_id) => {
+                            // Move folder into this folder as a child
+                            s.move_folder(*src_id, Some(id));
+                        }
                     }
                 }
-            }
-            s.clear_drag_target();
-            tx.instant();
-        })
+                s.clear_drag_target();
+                tx.instant();
+            },
+        )
         .child(arrow)
         .child(
             icon(&icons::FOLDER, 13.0)
@@ -733,17 +745,13 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
                         .gap(2.0)
                         .center_y()
                         .child(
-                            icon_btn(
-                                &icons::FOLDER,
-                                "新建文件夹",
-                                IconButtonVariant::GhostMuted,
-                            )
-                            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                                s.open_new_folder(None);
-                                tx.instant();
-                            })
-                            .build(p.k)
-                            .key("sidebar-new-folder"),
+                            icon_btn(&icons::FOLDER, "新建文件夹", IconButtonVariant::GhostMuted)
+                                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                    s.open_new_folder(None);
+                                    tx.instant();
+                                })
+                                .build(p.k)
+                                .key("sidebar-new-folder"),
                         )
                         .child(
                             icon_btn(
@@ -825,36 +833,36 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
         .px(4.0)
         .gap(2.0)
         // Accept drops onto the empty list area to move items to root level
-        .accepts_payload(move |_s: &AppState, p: &DragPayload| {
-            p.is::<DragItem>()
-        })
+        .accepts_payload(move |_s: &AppState, p: &DragPayload| p.is::<DragItem>())
         // Hover feedback: set drag target to root when payload is over the list background
-        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
-            match hover.phase() {
+        .on_payload_hover(
+            move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| match hover.phase() {
                 PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
                     s.set_drag_target(Some(DragTarget::Root));
                 }
                 PayloadHoverPhase::Leave => {
                     s.clear_drag_target();
                 }
-            }
-        })
+            },
+        )
         // Drop onto root level: move host/folder out of any folder
-        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
-            if p.is::<DragItem>() {
-                let item = p.downcast_ref::<DragItem>().unwrap();
-                match item {
-                    DragItem::Host(src_id) => {
-                        s.move_host_to_folder(*src_id, None);
-                    }
-                    DragItem::Folder(src_id) => {
-                        s.move_folder(*src_id, None);
+        .on_payload_drop(
+            move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+                if p.is::<DragItem>() {
+                    let item = p.downcast_ref::<DragItem>().unwrap();
+                    match item {
+                        DragItem::Host(src_id) => {
+                            s.move_host_to_folder(*src_id, None);
+                        }
+                        DragItem::Folder(src_id) => {
+                            s.move_folder(*src_id, None);
+                        }
                     }
                 }
-            }
-            s.clear_drag_target();
-            tx.instant();
-        });
+                s.clear_drag_target();
+                tx.instant();
+            },
+        );
     if tree.is_empty() {
         list = list.child(
             text("没有匹配的主机")
@@ -868,11 +876,7 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
         for (node, depth) in &tree {
             match node {
                 crate::model::SidebarTreeNode::Folder(folder_id) => {
-                    let folder = s
-                        .main
-                        .folders
-                        .iter()
-                        .find(|f| f.id == *folder_id);
+                    let folder = s.main.folders.iter().find(|f| f.id == *folder_id);
                     if let Some(folder) = folder {
                         let active = false; // folders don't have "active" selection state
                         list = list.child(folder_item(s, folder, active, *depth, p, pal));
@@ -1032,8 +1036,7 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
                 Ok(_) => {}
                 Err(e) => {
                     s.toasts.push(
-                        anomaly_rune_ui::Toast::danger("本地终端启动失败")
-                            .description(e),
+                        anomaly_rune_ui::Toast::danger("本地终端启动失败").description(e),
                         tx,
                     );
                 }
@@ -1143,20 +1146,15 @@ fn term_grid_el(
     tab_id: TabId,
     right: bool,
 ) -> El {
-    let mut g = grid(
-        t.term.vt.cols(),
-        cell_w,
-        cell_h,
-        t.term.rows.clone(),
-    )
-    .key(format!("terminal-grid{suffix}"))
-    .label(format!("terminal screen {}", t.title))
-    .focusable(true)
-    .keyboard_focus_only()
-    .hit()
-    .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
-        handle_terminal_drag(s, d, tx, tab_id, right);
-    });
+    let mut g = grid(t.term.vt.cols(), cell_w, cell_h, t.term.rows.clone())
+        .key(format!("terminal-grid{suffix}"))
+        .label(format!("terminal screen {}", t.title))
+        .focusable(true)
+        .keyboard_focus_only()
+        .hit()
+        .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+            handle_terminal_drag(s, d, tx, tab_id, right);
+        });
     if t.term.cursor_visible && blink_on {
         g = g
             .grid_caret(t.term.cursor.0, t.term.cursor.1)
@@ -1193,13 +1191,7 @@ fn term_grid_el_right(
     g
 }
 
-fn cell_at_pointer(
-    s: &AppState,
-    x: f32,
-    y: f32,
-    cols: u16,
-    rows: u16,
-) -> (u16, u16) {
+fn cell_at_pointer(s: &AppState, x: f32, y: f32, cols: u16, rows: u16) -> (u16, u16) {
     let cw = s.settings.terminal_cell_w().max(1.0);
     let ch = s.settings.terminal_cell_h().max(1.0);
     let col = ((x.max(0.0) / cw).floor() as i64).clamp(0, (cols as i64 - 1).max(0)) as u16;
@@ -1236,13 +1228,7 @@ fn handle_terminal_wheel(
 
 /// Converts a drag gesture on a terminal pane into selection, hyperlink click, or app
 /// mouse report. Dragging past the top/bottom edge auto-scrolls history one line per event.
-fn handle_terminal_drag(
-    s: &mut AppState,
-    d: &rune::Drag,
-    tx: &mut Tx,
-    tab_id: TabId,
-    right: bool,
-) {
+fn handle_terminal_drag(s: &mut AppState, d: &rune::Drag, tx: &mut Tx, tab_id: TabId, right: bool) {
     let cw = s.settings.terminal_cell_w().max(1.0);
     let ch = s.settings.terminal_cell_h().max(1.0);
     let (cols, rows) = s.pane_size(tab_id, right).unwrap_or((80, 24));
@@ -1323,12 +1309,7 @@ fn handle_terminal_drag(
 }
 
 /// Builds the overlay scrollbar thumb/track for a pane (None when there is no history).
-fn terminal_scrollbar_el(
-    s: &AppState,
-    tab_id: TabId,
-    right: bool,
-    pal: Palette,
-) -> Option<El> {
+fn terminal_scrollbar_el(s: &AppState, tab_id: TabId, right: bool, pal: Palette) -> Option<El> {
     let (offset, history, lines) = s.pane_scroll_info(tab_id, right)?;
     if history == 0 {
         return None;
@@ -1361,8 +1342,7 @@ fn terminal_scrollbar_el(
         let c = (i as f32 + 0.5) / SEGS as f32;
         let in_thumb = (c - center).abs() <= visible * 0.5;
         track = track.child(
-            el()
-                .key(format!("scrollbar-seg-{i}"))
+            el().key(format!("scrollbar-seg-{i}"))
                 .w_full()
                 .grow(1.0)
                 .radius(2.0)
@@ -1529,23 +1509,15 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
     let mut body = body;
     let tab_id = tab.id;
     let banner: Option<(&'static str, &'static str, String)> = match &tab.conn {
-        ConnectionStatus::Error(msg) => Some((
-            "terminal-error-callout",
-            "SSH 连接错误",
-            msg.clone(),
-        )),
+        ConnectionStatus::Error(msg) => {
+            Some(("terminal-error-callout", "SSH 连接错误", msg.clone()))
+        }
         ConnectionStatus::Disconnected => tab
             .term
             .disconnect_reason
             .clone()
             .filter(|_| tab.source_target.is_some())
-            .map(|reason| {
-                (
-                    "terminal-disconnect-callout",
-                    "连接已断开",
-                    reason,
-                )
-            }),
+            .map(|reason| ("terminal-disconnect-callout", "连接已断开", reason)),
         _ => None,
     };
     if let Some((key, title, msg)) = banner {
@@ -1599,11 +1571,20 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
     if let Some(sb) = terminal_scrollbar_el(s, tab_id, false, pal) {
         left_content = left_content.child(sb);
     }
-    let surface = terminal_surface_el("terminal-surface", tab_id, false, left_has_sel, left_content);
+    let surface = terminal_surface_el(
+        "terminal-surface",
+        tab_id,
+        false,
+        left_has_sel,
+        left_content,
+    );
 
     let view_content: El = if tab.split {
-        let right_has_sel =
-            tab.sel_all || tab.term_right.as_ref().is_some_and(|t| t.has_pointer_selection());
+        let right_has_sel = tab.sel_all
+            || tab
+                .term_right
+                .as_ref()
+                .is_some_and(|t| t.has_pointer_selection());
         let right_grid = term_grid_el_right(tab, pal, cell_w, cell_h, blink_on, tab_id);
         let mut right_content = col()
             .key("terminal-right-content")
@@ -1672,8 +1653,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                     )
                     .separator()
                     .item(
-                        PopupItem::new("term-clear-selection", "取消选择")
-                            .enabled(right_has_sel),
+                        PopupItem::new("term-clear-selection", "取消选择").enabled(right_has_sel),
                     );
                 tx.popup_menu(
                     menu,

@@ -7,15 +7,13 @@ use rune::{Color, GridRow, Waker};
 
 use crate::local_shell::LocalShell;
 use crate::theme;
-use crate::transport::{
-    SftpEvent, SshSessionHandle, SshTarget, TransportEvent, spawn_ssh,
-};
-use crate::vt::{MouseMode, SearchHit, TermAppearance, VtTerm};
+use crate::transport::{SftpEvent, SshSessionHandle, SshTarget, TransportEvent, spawn_ssh};
+use crate::vt::{MouseMode, SearchHit, TermAppearance, VtTerm, VtTermConfig};
 use crate::zmodem::ZmTransportEvent;
 
 use super::hosts::{ConnectionStatus, HostId, TabId, ZmodemState};
-use super::sftp::TabSftpState;
 use super::settings::SettingsState;
+use super::sftp::TabSftpState;
 
 /// Wraps the VT emulator (`alacritty_terminal::Term` inside `VtTerm`) plus the channel endpoints
 /// to its SSH session. Lives on the UI thread; only channel `.try_iter()`/`send` calls touch it.
@@ -48,14 +46,7 @@ impl TermHandle {
         scrollback_lines: u32,
     ) -> Self {
         let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
+            VtTermConfig::new(cols, lines, font_family, scrollback_lines, fg, bg),
             |_| {},
         );
         let mut me = Self {
@@ -90,42 +81,22 @@ impl TermHandle {
         let session = spawn_ssh(target);
         Self::from_session(
             session,
-            cols,
-            lines,
-            fg,
-            bg,
-            font_family,
-            scrollback_lines,
+            VtTermConfig::new(cols, lines, font_family, scrollback_lines, fg, bg),
             waker_slot,
         )
     }
 
     pub fn from_session(
         session: SshSessionHandle,
-        cols: u16,
-        lines: u16,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
+        config: VtTermConfig,
         waker_slot: &Arc<Mutex<Option<Waker>>>,
     ) -> Self {
         let cmd_tx = session.cmd_tx.clone();
-        let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
-            move |reply| {
-                let _ = cmd_tx.send(crate::transport::TransportCommand::Input(
-                    reply.into_bytes(),
-                ));
-            },
-        );
+        let vt = VtTerm::new(config, move |reply| {
+            let _ = cmd_tx.send(crate::transport::TransportCommand::Input(
+                reply.into_bytes(),
+            ));
+        });
         if let Ok(guard) = waker_slot.lock()
             && let Some(waker) = guard.as_ref()
             && let Ok(mut slot) = session.wake_cb.lock()
@@ -171,14 +142,7 @@ impl TermHandle {
         scrollback_lines: u32,
     ) -> Result<Self, String> {
         let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
+            VtTermConfig::new(cols, lines, font_family, scrollback_lines, fg, bg),
             |_| {},
         );
         let local_shell = LocalShell::spawn(cols, lines)?;
@@ -543,10 +507,7 @@ impl TabState {
         if hits == self.search_matches {
             return;
         }
-        let current_line = self
-            .search_matches
-            .get(self.search_current)
-            .map(|h| h.line);
+        let current_line = self.search_matches.get(self.search_current).map(|h| h.line);
         self.search_matches = hits;
         if let Some(line) = current_line
             && let Some(idx) = self.search_matches.iter().position(|h| h.line == line)
@@ -589,11 +550,7 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 pub(crate) fn valid_sftp_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }
 
 /// Best-effort local user name used as the default for quick connect.
@@ -609,9 +566,12 @@ pub(crate) fn local_username() -> String {
 }
 
 /// Applies terminal appearance derived from settings + palette to one terminal handle.
-pub(crate) fn apply_term_style(term: &mut TermHandle, settings: &SettingsState, palette: &theme::Palette) {
-    term.vt
-        .set_pointer_selection_bg(palette.accent.alpha(0.28));
+pub(crate) fn apply_term_style(
+    term: &mut TermHandle,
+    settings: &SettingsState,
+    palette: &theme::Palette,
+) {
+    term.vt.set_pointer_selection_bg(palette.accent.alpha(0.28));
     term.apply_appearance(TermAppearance {
         font_size: settings.terminal_font_size(),
         cell_h: settings.terminal_cell_h(),
@@ -623,4 +583,3 @@ pub(crate) fn apply_term_style(term: &mut TermHandle, settings: &SettingsState, 
         scrollback_lines: settings.scrollback_lines,
     });
 }
-

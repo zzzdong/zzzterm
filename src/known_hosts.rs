@@ -168,7 +168,12 @@ pub fn server_key_parts(key: &PublicKeyOrCertificate) -> Option<(String, String,
 }
 
 /// Learns (adds) a host key to the known_hosts file at `path`.
-fn learn(host: &str, port: u16, path: &std::path::Path, key: &PublicKeyOrCertificate) -> Result<(), String> {
+fn learn(
+    host: &str,
+    port: u16,
+    path: &std::path::Path,
+    key: &PublicKeyOrCertificate,
+) -> Result<(), String> {
     let Some((_fingerprint, ssh_pk)) = key_parts(key) else {
         return Err("cannot extract key parts".to_string());
     };
@@ -179,7 +184,10 @@ fn learn(host: &str, port: u16, path: &std::path::Path, key: &PublicKeyOrCertifi
     }
     // Append if not already present
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    if existing.lines().any(|l| l.contains(&format!("{host}:{port}"))) {
+    if existing
+        .lines()
+        .any(|l| l.contains(&format!("{host}:{port}")))
+    {
         return Ok(());
     }
     std::fs::OpenOptions::new()
@@ -231,7 +239,10 @@ fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String>
 /// Decodes a base64 string (MIME variant used by OpenSSH public keys).
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     // Manual base64 decode to avoid adding a data_encoding dependency.
-    let input: String = input.chars().filter(|c| *c != '=' && !c.is_whitespace()).collect();
+    let input: String = input
+        .chars()
+        .filter(|c| *c != '=' && !c.is_whitespace())
+        .collect();
     if input.is_empty() {
         return Some(Vec::new());
     }
@@ -275,6 +286,32 @@ pub fn key_fingerprint(raw: &[u8]) -> String {
     s
 }
 
+/// Simple base64 encode for tests.
+#[cfg(test)]
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,30 +350,4 @@ mod tests {
         assert_eq!(saved[0], "ab:cd:ef:01");
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Simple base64 encode for tests.
-#[allow(dead_code)]
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }

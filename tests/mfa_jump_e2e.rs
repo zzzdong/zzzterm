@@ -386,6 +386,10 @@ struct TestServers {
 }
 
 fn spawn_test_servers() -> TestServers {
+    // Two tests in this binary share the same per-process host key path; serialize generation
+    // so concurrent `ssh-keygen` calls cannot race on the same file.
+    static HOST_KEY_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = HOST_KEY_LOCK.lock().unwrap();
     let key_dir =
         std::env::temp_dir().join(format!("zzzterm-mfa-jump-test-{}", std::process::id()));
     std::fs::create_dir_all(&key_dir).unwrap();
@@ -400,6 +404,7 @@ fn spawn_test_servers() -> TestServers {
         assert!(status.success(), "ssh-keygen failed");
     }
     let host_key = russh::keys::load_secret_key(&key_path, None).expect("load host key");
+    drop(_guard);
 
     let bind = || {
         let l = StdTcpListener::bind("127.0.0.1:0").unwrap();

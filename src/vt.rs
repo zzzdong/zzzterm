@@ -138,23 +138,61 @@ pub struct VtTerm {
     cached: RefCell<Option<VtSnapshot>>,
 }
 
-impl VtTerm {
+/// Construction parameters for a `VtTerm`; font metrics default to the app theme.
+#[derive(Clone, Debug)]
+pub struct VtTermConfig {
+    pub cols: u16,
+    pub lines: u16,
+    pub font_size: f32,
+    pub cell_h: f32,
+    pub font_family: String,
+    pub scrollback_lines: u32,
+    pub fg: Color,
+    pub bg: Color,
+}
+
+impl VtTermConfig {
     pub fn new(
         cols: u16,
         lines: u16,
-        font_size: f32,
-        cell_h: f32,
         font_family: &str,
         scrollback_lines: u32,
-        default_fg: Color,
-        default_bg: Color,
+        fg: Color,
+        bg: Color,
+    ) -> Self {
+        Self {
+            cols,
+            lines,
+            font_size: crate::theme::FONT_SIZE,
+            cell_h: crate::theme::CELL_H,
+            font_family: font_family.to_string(),
+            scrollback_lines,
+            fg,
+            bg,
+        }
+    }
+}
+
+impl VtTerm {
+    pub fn new(
+        config: VtTermConfig,
         on_pty_write: impl Fn(String) + Send + Sync + 'static,
     ) -> Self {
+        let VtTermConfig {
+            cols,
+            lines,
+            font_size,
+            cell_h,
+            font_family,
+            scrollback_lines,
+            fg: default_fg,
+            bg: default_bg,
+        } = config;
         let size = VtSize {
             cols: cols as usize,
             lines: lines as usize,
         };
-        let config = alacritty_terminal::term::Config {
+        let term_config = alacritty_terminal::term::Config {
             scrolling_history: scrollback_lines as usize,
             ..Default::default()
         };
@@ -162,11 +200,11 @@ impl VtTerm {
         let proxy = Proxy {
             on_pty_write: on_pty_write_arc.clone(),
         };
-        let term = Term::new(config, &size, proxy);
+        let term = Term::new(term_config, &size, proxy);
         let style = TextStyle::new(font_size, 400.0)
             .lh(cell_h)
             .mono()
-            .family(Family::intern(font_family));
+            .family(Family::intern(&font_family));
         Self {
             term,
             parser: Processor::new(),
@@ -175,7 +213,7 @@ impl VtTerm {
             font_size,
             cell_h,
             style,
-            font_family: font_family.to_string(),
+            font_family,
             scrollback_lines,
             default_fg: color_to_rgb(default_fg),
             default_bg: color_to_rgb(default_bg),
@@ -375,9 +413,7 @@ impl VtTerm {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.term
-            .selection_to_string()
-            .filter(|s| !s.is_empty())
+        self.term.selection_to_string().filter(|s| !s.is_empty())
     }
 
     pub fn has_pointer_selection(&self) -> bool {
@@ -444,7 +480,14 @@ impl VtTerm {
             return Vec::new();
         }
         let b = if release { 3 } else { button.min(223) };
-        vec![0x1b, b'[', b'M', 32u8.saturating_add(b), 32u8.saturating_add(x as u8), 32u8.saturating_add(y as u8)]
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(b),
+            32u8.saturating_add(x as u8),
+            32u8.saturating_add(y as u8),
+        ]
     }
 
     pub fn cols(&self) -> u16 {
@@ -659,7 +702,8 @@ impl VtTerm {
                 let end = if abs_line == el { ec } else { cols - 1 };
                 (start <= end && start < cols).then(|| (start, end.min(cols - 1)))
             });
-            let (grid_row, plain) = self.build_row(row_cells, content.colors, abs_line, pointer_sel);
+            let (grid_row, plain) =
+                self.build_row(row_cells, content.colors, abs_line, pointer_sel);
             rows.push(Rc::new(grid_row));
             text_lines.push(plain);
         }
@@ -893,17 +937,74 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
+fn resolve_color(color: VtColor, colors: &Colors, default_fg: Rgb, default_bg: Rgb) -> Rgb {
+    match color {
+        VtColor::Spec(rgb) => rgb,
+        VtColor::Indexed(i) => colors[i as usize].unwrap_or_else(|| palette_256(i)),
+        VtColor::Named(n) => match n {
+            NamedColor::Foreground | NamedColor::Cursor => colors[n].unwrap_or(default_fg),
+            NamedColor::Background => colors[n].unwrap_or(default_bg),
+            _ => {
+                let idx = n as usize;
+                if idx < 256 {
+                    colors[idx].unwrap_or_else(|| palette_256(idx as u8))
+                } else {
+                    default_fg
+                }
+            }
+        },
+    }
+}
+
+fn palette_256(i: u8) -> Rgb {
+    const BASE16: [(u8, u8, u8); 16] = [
+        (30, 32, 40),
+        (224, 88, 88),
+        (98, 196, 108),
+        (220, 188, 80),
+        (90, 152, 240),
+        (198, 118, 224),
+        (72, 196, 200),
+        (208, 212, 220),
+        (110, 116, 128),
+        (245, 118, 118),
+        (128, 224, 134),
+        (240, 210, 110),
+        (130, 180, 250),
+        (222, 150, 240),
+        (110, 222, 224),
+        (245, 247, 250),
+    ];
+    if i < 16 {
+        let (r, g, b) = BASE16[i as usize];
+        Rgb { r, g, b }
+    } else if i < 232 {
+        let n = i - 16;
+        let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+        Rgb {
+            r: level(n / 36),
+            g: level((n % 36) / 6),
+            b: level(n % 6),
+        }
+    } else {
+        let v = 8 + 10 * (i - 232);
+        Rgb { r: v, g: v, b: v }
+    }
+}
+
 #[cfg(test)]
 fn make_test_term(cols: u16, lines: u16, scrollback: u32) -> VtTerm {
     VtTerm::new(
-        cols,
-        lines,
-        14.0,
-        19.0,
-        "monospace",
-        scrollback,
-        Color::srgb(0xffffff),
-        Color::srgb(0x000000),
+        VtTermConfig {
+            cols,
+            lines,
+            font_size: 14.0,
+            cell_h: 19.0,
+            font_family: "monospace".to_string(),
+            scrollback_lines: scrollback,
+            fg: Color::srgb(0xffffff),
+            bg: Color::srgb(0x000000),
+        },
         |_| {},
     )
 }
@@ -986,7 +1087,10 @@ mod tests {
         term.begin_pointer_selection(0, 6, 1);
         assert!(term.update_pointer_selection(1, 5));
         let text = term.selection_text().unwrap();
-        assert!(text.contains("world") && text.contains("second"), "{text:?}");
+        assert!(
+            text.contains("world") && text.contains("second"),
+            "{text:?}"
+        );
 
         // A press without movement clears the selection.
         term.begin_pointer_selection(1, 0, 1);
@@ -1024,14 +1128,23 @@ mod tests {
         term.begin_pointer_selection(0, 1, 2);
         let word = term.selection_text().unwrap_or_default();
         assert!(word.contains("hello"), "word selection: {word:?}");
-        assert!(!word.contains("world"), "should not select whole line: {word:?}");
+        assert!(
+            !word.contains("world"),
+            "should not select whole line: {word:?}"
+        );
         term.finish_pointer_selection(0, 1);
-        assert!(term.has_pointer_selection(), "word selection stays after click");
+        assert!(
+            term.has_pointer_selection(),
+            "word selection stays after click"
+        );
 
         term.begin_pointer_selection(0, 1, 3);
         let line = term.selection_text().unwrap_or_default();
         assert!(line.contains("hello world"), "line selection: {line:?}");
-        assert!(!line.contains("second"), "line selection is one line: {line:?}");
+        assert!(
+            !line.contains("second"),
+            "line selection is one line: {line:?}"
+        );
         term.finish_pointer_selection(0, 1);
         assert!(term.has_pointer_selection());
     }
@@ -1075,60 +1188,5 @@ mod tests {
         assert!(!term.set_display_offset(10));
         assert!(term.set_display_offset(9999));
         assert_eq!(term.display_offset(), term.history_size());
-    }
-}
-
-fn resolve_color(color: VtColor, colors: &Colors, default_fg: Rgb, default_bg: Rgb) -> Rgb {
-    match color {
-        VtColor::Spec(rgb) => rgb,
-        VtColor::Indexed(i) => colors[i as usize].unwrap_or_else(|| palette_256(i)),
-        VtColor::Named(n) => match n {
-            NamedColor::Foreground | NamedColor::Cursor => colors[n].unwrap_or(default_fg),
-            NamedColor::Background => colors[n].unwrap_or(default_bg),
-            _ => {
-                let idx = n as usize;
-                if idx < 256 {
-                    colors[idx].unwrap_or_else(|| palette_256(idx as u8))
-                } else {
-                    default_fg
-                }
-            }
-        },
-    }
-}
-
-fn palette_256(i: u8) -> Rgb {
-    const BASE16: [(u8, u8, u8); 16] = [
-        (30, 32, 40),
-        (224, 88, 88),
-        (98, 196, 108),
-        (220, 188, 80),
-        (90, 152, 240),
-        (198, 118, 224),
-        (72, 196, 200),
-        (208, 212, 220),
-        (110, 116, 128),
-        (245, 118, 118),
-        (128, 224, 134),
-        (240, 210, 110),
-        (130, 180, 250),
-        (222, 150, 240),
-        (110, 222, 224),
-        (245, 247, 250),
-    ];
-    if i < 16 {
-        let (r, g, b) = BASE16[i as usize];
-        Rgb { r, g, b }
-    } else if i < 232 {
-        let n = i - 16;
-        let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
-        Rgb {
-            r: level(n / 36),
-            g: level((n % 36) / 6),
-            b: level(n % 6),
-        }
-    } else {
-        let v = 8 + 10 * (i - 232);
-        Rgb { r: v, g: v, b: v }
     }
 }
