@@ -123,7 +123,9 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
     let _ = std::fs::remove_dir_all(&local_dl_dir);
     std::fs::create_dir_all(&local_dl_dir).unwrap();
 
-    SettingsState::set_config_dir_override(Some(out_dir().join("test-config-sftp-e2e")));
+    let cfg_dir = out_dir().join("test-config-sftp-e2e");
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    SettingsState::set_config_dir_override(Some(cfg_dir));
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
 
@@ -246,7 +248,7 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.active_tab().unwrap().sftp.selected,
-        Some(alpha_idx)
+        vec![alpha_idx]
     );
     let dl_dir_str = local_dl_dir.to_string_lossy().to_string();
     rt.update(|s, _| s.main.sftp.download_dir = dl_dir_str);

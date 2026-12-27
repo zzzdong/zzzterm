@@ -79,6 +79,24 @@ pub struct SearchHit {
     pub len: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionMode {
+    #[default]
+    Simple,
+    Word,
+    Line,
+}
+
+/// Application mouse-reporting mode enabled by a full-screen program (vim/tmux/etc.).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseMode {
+    pub enabled: bool,
+    pub sgr: bool,
+    pub drag: bool,
+    pub motion: bool,
+    pub alt_screen: bool,
+}
+
 fn default_search_match_bg() -> Color {
     Color::srgb(0xf6c177).alpha(0.32)
 }
@@ -108,6 +126,7 @@ pub struct VtTerm {
     /// Highlight color for mouse-drag text selections.
     pointer_selection_bg: Color,
     sel_anchor: Option<Point>,
+    sel_mode: SelectionMode,
     search_match_bg: Color,
     search_current_bg: Color,
     search_highlights: Vec<SearchHit>,
@@ -163,6 +182,7 @@ impl VtTerm {
             select_all_bg: None,
             pointer_selection_bg: default_selection_bg(),
             sel_anchor: None,
+            sel_mode: SelectionMode::Simple,
             search_match_bg: default_search_match_bg(),
             search_current_bg: default_search_current_bg(),
             search_highlights: Vec::new(),
@@ -233,9 +253,11 @@ impl VtTerm {
                 changed = true;
             }
             self.sel_anchor = None;
+            self.sel_mode = SelectionMode::Simple;
         } else if self.term.selection.take().is_some() {
             changed = true;
             self.sel_anchor = None;
+            self.sel_mode = SelectionMode::Simple;
         }
         if changed {
             self.dirty.set(true);
@@ -257,12 +279,31 @@ impl VtTerm {
         Point::new(line, column)
     }
 
-    /// Starts a drag selection at a displayed cell (row/column relative to the viewport).
-    /// Clears any previous selection until the pointer actually moves.
-    pub fn begin_pointer_selection(&mut self, row: u16, col: u16) {
+    /// Starts a drag selection at a displayed cell (`clicks`: 1 = simple, 2 = word,
+    /// 3+ = whole line).
+    pub fn begin_pointer_selection(&mut self, row: u16, col: u16, clicks: u32) {
         self.select_all_bg = None;
         self.term.selection = None;
-        self.sel_anchor = Some(self.point_for_cell(row, col));
+        let point = self.point_for_cell(row, col);
+        self.sel_anchor = Some(point);
+        self.sel_mode = match clicks {
+            2 => SelectionMode::Word,
+            c if c >= 3 => SelectionMode::Line,
+            _ => SelectionMode::Simple,
+        };
+        match self.sel_mode {
+            SelectionMode::Simple => {}
+            SelectionMode::Word => {
+                let mut sel = Selection::new(SelectionType::Semantic, point, Side::Left);
+                sel.update(point, Side::Right);
+                self.term.selection = Some(sel);
+            }
+            SelectionMode::Line => {
+                let mut sel = Selection::new(SelectionType::Lines, point, Side::Left);
+                sel.update(point, Side::Right);
+                self.term.selection = Some(sel);
+            }
+        }
         self.dirty.set(true);
     }
 
@@ -271,13 +312,28 @@ impl VtTerm {
             return false;
         };
         let current = self.point_for_cell(row, col);
-        let (start, end) = if anchor <= current {
-            (anchor, current)
-        } else {
-            (current, anchor)
+        let sel = match self.sel_mode {
+            SelectionMode::Simple => {
+                let (start, end) = if anchor <= current {
+                    (anchor, current)
+                } else {
+                    (current, anchor)
+                };
+                let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+                sel.update(end, Side::Right);
+                sel
+            }
+            SelectionMode::Word => {
+                let mut sel = Selection::new(SelectionType::Semantic, anchor, Side::Left);
+                sel.update(current, Side::Right);
+                sel
+            }
+            SelectionMode::Line => {
+                let mut sel = Selection::new(SelectionType::Lines, anchor, Side::Left);
+                sel.update(current, Side::Right);
+                sel
+            }
         };
-        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
-        sel.update(end, Side::Right);
         if self.term.selection.as_ref() == Some(&sel) {
             return false;
         }
@@ -286,28 +342,33 @@ impl VtTerm {
         true
     }
 
-    /// Finishes a drag; a press without movement clears the selection (plain click).
+    /// Finishes a drag; a plain click without movement clears the selection. Word/line
+    /// clicks keep their selection.
     pub fn finish_pointer_selection(&mut self, row: u16, col: u16) -> bool {
         let Some(anchor) = self.sel_anchor else {
             return false;
         };
         let current = self.point_for_cell(row, col);
-        let changed = if anchor == current {
+        let mut changed = false;
+        if current != anchor {
+            changed |= self.update_pointer_selection(row, col);
+        }
+        if self.sel_mode == SelectionMode::Simple && current == anchor {
             let had = self.term.selection.take().is_some();
             if had {
                 self.dirty.set(true);
+                changed = true;
             }
-            had
-        } else {
-            self.update_pointer_selection(row, col)
-        };
+        }
         self.sel_anchor = None;
+        self.sel_mode = SelectionMode::Simple;
         changed
     }
 
     pub fn clear_pointer_selection(&mut self) {
         let changed = self.term.selection.take().is_some();
         self.sel_anchor = None;
+        self.sel_mode = SelectionMode::Simple;
         if changed {
             self.dirty.set(true);
         }
@@ -321,6 +382,69 @@ impl VtTerm {
 
     pub fn has_pointer_selection(&self) -> bool {
         self.term.selection.is_some()
+    }
+
+    /// Jumps the viewport history to an absolute display offset (0 = live bottom).
+    pub fn set_display_offset(&mut self, offset: usize) -> bool {
+        let max = self.term.grid().history_size();
+        let target = offset.min(max);
+        let current = self.term.grid().display_offset();
+        if target == current {
+            return false;
+        }
+        self.term
+            .scroll_display(Scroll::Delta(target as i32 - current as i32));
+        self.dirty.set(true);
+        true
+    }
+
+    /// Returns the OSC-8 hyperlink URI on a displayed cell, if any.
+    pub fn hyperlink_at(&self, row: u16, col: u16) -> Option<String> {
+        let offset = self.term.grid().display_offset() as i32;
+        let line = row as i32 - offset;
+        let history = self.term.grid().history_size() as i32;
+        if line < -history || line >= self.lines as i32 {
+            return None;
+        }
+        let column = Column((col as usize).min(self.cols.saturating_sub(1) as usize));
+        let cell = &self.term.grid()[Line(line)][column];
+        cell.hyperlink().map(|h| h.uri().to_string())
+    }
+
+    /// Active application mouse-reporting mode (DECSET 1000/1002/1003/1006).
+    pub fn mouse_mode(&self) -> MouseMode {
+        let mode = *self.term.mode();
+        MouseMode {
+            enabled: mode.intersects(
+                TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
+            ),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            drag: mode.contains(TermMode::MOUSE_DRAG),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+        }
+    }
+
+    /// Encodes a mouse button/wheel report. Coordinates are 0-based terminal cells; the
+    /// encoded form uses 1-based cells as required by X10/SGR protocols.
+    pub fn encode_mouse_report(
+        button: u8,
+        col: u16,
+        row: u16,
+        release: bool,
+        sgr: bool,
+    ) -> Vec<u8> {
+        let x = col.saturating_add(1);
+        let y = row.saturating_add(1);
+        if sgr {
+            let suffix = if release { 'm' } else { 'M' };
+            return format!("\x1b[<{button};{x};{y}{suffix}").into_bytes();
+        }
+        if x > 223 || y > 223 {
+            return Vec::new();
+        }
+        let b = if release { 3 } else { button.min(223) };
+        vec![0x1b, b'[', b'M', 32u8.saturating_add(b), 32u8.saturating_add(x as u8), 32u8.saturating_add(y as u8)]
     }
 
     pub fn cols(&self) -> u16 {
@@ -571,6 +695,7 @@ impl VtTerm {
         let mut resolved_fg = vec![self.default_fg; cols];
         let mut resolved_bg = vec![self.default_bg; cols];
         let mut flags_per_col = vec![Flags::empty(); cols];
+        let mut link_per_col = vec![false; cols];
 
         for (c, slot) in cells.iter().enumerate() {
             let Some(cell) = slot else {
@@ -616,9 +741,18 @@ impl VtTerm {
             if cell.flags.contains(Flags::DIM) {
                 fg = scale_rgb(fg, 0.65);
             }
+            let link = cell.hyperlink().is_some();
+            if link {
+                fg = Rgb {
+                    r: 0x7a,
+                    g: 0xa2,
+                    b: 0xf7,
+                };
+            }
             resolved_fg[c] = fg;
             resolved_bg[c] = bg;
             flags_per_col[c] = cell.flags;
+            link_per_col[c] = link;
         }
 
         // Byte offsets of each column inside the narrow-cell string.
@@ -644,14 +778,15 @@ impl VtTerm {
             let fg = resolved_fg[c];
             let bold = flags_per_col[c].contains(Flags::BOLD);
             let italic = flags_per_col[c].contains(Flags::ITALIC);
-            let underline = flags_per_col[c].contains(Flags::UNDERLINE);
+            let underline = flags_per_col[c].contains(Flags::UNDERLINE) || link_per_col[c];
             let mut end_col = c + 1;
             while end_col < cols
                 && !flags_per_col[end_col].intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
                 && resolved_fg[end_col] == fg
                 && flags_per_col[end_col].contains(Flags::BOLD) == bold
                 && flags_per_col[end_col].contains(Flags::ITALIC) == italic
-                && flags_per_col[end_col].contains(Flags::UNDERLINE) == underline
+                && (flags_per_col[end_col].contains(Flags::UNDERLINE) || link_per_col[end_col])
+                    == underline
             {
                 end_col += 1;
             }
@@ -838,23 +973,23 @@ mod tests {
     fn pointer_selection_extracts_text_in_both_directions() {
         let mut term = make_test_term(20, 4, 50);
         term.feed(b"hello world\r\nsecond line\r\n");
-        term.begin_pointer_selection(0, 0);
+        term.begin_pointer_selection(0, 0, 1);
         assert!(term.update_pointer_selection(0, 4));
         assert_eq!(term.selection_text().as_deref(), Some("hello"));
 
         // Backwards drag selects the same inclusive range.
-        term.begin_pointer_selection(0, 6);
+        term.begin_pointer_selection(0, 6, 1);
         assert!(term.update_pointer_selection(0, 2));
         assert_eq!(term.selection_text().as_deref(), Some("llo w"));
 
         // Multi-line selection crosses the line break.
-        term.begin_pointer_selection(0, 6);
+        term.begin_pointer_selection(0, 6, 1);
         assert!(term.update_pointer_selection(1, 5));
         let text = term.selection_text().unwrap();
         assert!(text.contains("world") && text.contains("second"), "{text:?}");
 
         // A press without movement clears the selection.
-        term.begin_pointer_selection(1, 0);
+        term.begin_pointer_selection(1, 0, 1);
         term.finish_pointer_selection(1, 0);
         assert!(!term.has_pointer_selection());
         assert_eq!(term.selection_text(), None);
@@ -880,6 +1015,66 @@ mod tests {
             scrollback_lines: 40,
         });
         assert!(term.history_size() <= 40);
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_line() {
+        let mut term = make_test_term(24, 4, 50);
+        term.feed(b"hello world\r\nsecond line\r\n");
+        term.begin_pointer_selection(0, 1, 2);
+        let word = term.selection_text().unwrap_or_default();
+        assert!(word.contains("hello"), "word selection: {word:?}");
+        assert!(!word.contains("world"), "should not select whole line: {word:?}");
+        term.finish_pointer_selection(0, 1);
+        assert!(term.has_pointer_selection(), "word selection stays after click");
+
+        term.begin_pointer_selection(0, 1, 3);
+        let line = term.selection_text().unwrap_or_default();
+        assert!(line.contains("hello world"), "line selection: {line:?}");
+        assert!(!line.contains("second"), "line selection is one line: {line:?}");
+        term.finish_pointer_selection(0, 1);
+        assert!(term.has_pointer_selection());
+    }
+
+    #[test]
+    fn osc8_hyperlink_and_mouse_mode_are_detected() {
+        let mut term = make_test_term(40, 4, 50);
+        term.feed(b"\x1b]8;;https://example.com\x1b\\CLICK\x1b]8;;\x1b\\ plain\r\n");
+        assert_eq!(
+            term.hyperlink_at(0, 0).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(term.hyperlink_at(0, 20), None);
+
+        assert!(!term.mouse_mode().enabled);
+        term.feed(b"\x1b[?1002h\x1b[?1006h");
+        let mode = term.mouse_mode();
+        assert!(mode.enabled);
+        assert!(mode.sgr);
+        assert!(mode.drag);
+        assert_eq!(
+            VtTerm::encode_mouse_report(64, 3, 4, false, true),
+            b"\x1b[<64;4;5M".to_vec()
+        );
+        assert_eq!(
+            VtTerm::encode_mouse_report(0, 3, 4, true, true),
+            b"\x1b[<0;4;5m".to_vec()
+        );
+        assert_eq!(
+            VtTerm::encode_mouse_report(0, 0, 0, false, false),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+    }
+
+    #[test]
+    fn display_offset_can_be_set_directly() {
+        let mut term = make_test_term(20, 4, 200);
+        feed_lines(&mut term, 60);
+        assert!(term.set_display_offset(10));
+        assert_eq!(term.display_offset(), 10);
+        assert!(!term.set_display_offset(10));
+        assert!(term.set_display_offset(9999));
+        assert_eq!(term.display_offset(), term.history_size());
     }
 }
 

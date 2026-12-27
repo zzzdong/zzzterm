@@ -4,6 +4,7 @@
 //! The UI thread never `.await`s SSH; it drains transport channels in `poll` and receives
 //! `Waker` callbacks from background Tokio threads to schedule repaints.
 
+pub mod confirm;
 pub mod keys;
 pub mod new_conn;
 pub mod prompt;
@@ -61,8 +62,12 @@ pub fn palette_items(s: &AppState) -> Vec<PaletteItem> {
             .keys(&[shell::PRIMARY_LABEL, "F"]),
         PaletteItem::new("cmd:new-folder", "新建文件夹", "主机")
             .icon(&icons::FOLDER),
-        PaletteItem::new("cmd:import-ssh-config", "从 ~/.ssh/config 导入主机", "主机")
+        PaletteItem::new("cmd:import-ssh-config", "从 SSH 配置导入主机", "主机")
             .icon(&icons::SERVER),
+        PaletteItem::new("cmd:export-workspace", "导出工作区 JSON", "主机")
+            .icon(&icons::DOWNLOAD),
+        PaletteItem::new("cmd:reconnect", "重连当前标签页", "连接")
+            .icon(&icons::TERMINAL),
         PaletteItem::new("cmd:close-tab", "关闭当前标签页", "操作")
             .keys(&[shell::PRIMARY_LABEL, "W"]),
     ]);
@@ -123,6 +128,39 @@ fn palette_run(s: &mut AppState, id: &str, tx: &mut Tx) {
                     );
                 }
             },
+            "cmd:export-workspace" => match s.export_workspace_file() {
+                Ok(path) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::success("工作区已导出").description(format!(
+                            "{}（{}）",
+                            path.display(),
+                            if s.settings.export_include_secrets {
+                                "包含敏感信息"
+                            } else {
+                                "已脱敏"
+                            }
+                        )),
+                        tx,
+                    );
+                }
+                Err(e) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::danger("导出工作区失败").description(e),
+                        tx,
+                    );
+                }
+            },
+            "cmd:reconnect" => {
+                if let Some(tab_id) = s.main.active_tab
+                    && s.reconnect_tab(tab_id)
+                {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::warning("正在重新连接")
+                            .description("将建立新的 SSH 会话，原滚动历史不会保留"),
+                        tx,
+                    );
+                }
+            }
             "cmd:close-tab" => s.close_active_tab(),
             "cmd:toggle-sidebar" => s.main.sidebar_open = !s.main.sidebar_open,
             "cmd:toggle-sftp" => s.main.sftp.open = !s.main.sftp.open,
@@ -149,7 +187,7 @@ fn key_ch(ev: &KeyEvent) -> Option<char> {
 }
 
 fn handle_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if popup_menu_is_open(s) || s.prompt.is_some() {
+    if popup_menu_is_open(s) || s.prompt.is_some() || s.confirm.is_some() {
         return false;
     }
     let is_shortcut = ev.is_command('k')
@@ -224,7 +262,12 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
     if handle_shortcut(s, ev, tx) {
         return true;
     }
-    if s.new_conn.is_some() || s.settings_open || s.palette.is_open() || s.prompt.is_some() {
+    if s.new_conn.is_some()
+        || s.settings_open
+        || s.palette.is_open()
+        || s.prompt.is_some()
+        || s.confirm.is_some()
+    {
         return false;
     }
     // Terminal clipboard / select-all shortcuts: Ctrl+Shift+A/C/V (and Cmd+C/V on macOS).
@@ -302,7 +345,7 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
 }
 
 fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.prompt.is_some() {
+    if s.prompt.is_some() || s.confirm.is_some() {
         return false;
     }
     if handle_shortcut(s, ev, tx) {
@@ -330,6 +373,8 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // Global page-style zoom scales every control (title bar, sidebar, dialogs, terminal).
+    cx.zoom(s.settings.ui_scale.max(0.1));
     cx.keyboard_focus_only();
     let dark = s
         .main
@@ -378,6 +423,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     new_conn::mount(s, p, pal, &mut layer);
     settings::mount(s, p, pal, &mut layer);
     prompt::mount(s, p, pal, &mut layer);
+    confirm::mount(s, p, pal, &mut layer);
 
     if let Some(req) = s.open_menu.as_ref().filter(|r| r.is_open()) {
         rune_kit::Menu::from_popup_menu(

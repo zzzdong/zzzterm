@@ -68,6 +68,10 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.conf")
 }
 
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.conf")
+}
+
 /// Serializable snapshot of the user's saved hosts and folders.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceData {
@@ -189,6 +193,7 @@ pub fn load_workspace() -> Option<WorkspaceData> {
                     data.next_folder_id = data.next_folder_id.max(v);
                 }
             }
+            // Host `last_used` is appended after the original fields for forward compatibility.
             _ => {}
         }
     }
@@ -239,6 +244,10 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
     let keepalive = parse_bool(parts[19]);
     let accept_unknown_host = parse_bool(parts[20]);
     let startup_command = unescape_field(parts[21]);
+    let last_used = parts
+        .get(22)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let jump = if jump_host.is_empty() {
         None
     } else {
@@ -270,6 +279,7 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
         keepalive,
         accept_unknown_host,
         startup_command,
+        last_used,
     })
 }
 
@@ -331,6 +341,7 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
             u8::from(h.keepalive).to_string(),
             u8::from(h.accept_unknown_host).to_string(),
             escape_field(&h.startup_command),
+            h.last_used.to_string(),
         ];
         out.push_str(&fields.join("\t"));
         out.push('\n');
@@ -338,6 +349,230 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
     out.push_str(&format!("next_host\t{}\n", data.next_host_id));
     out.push_str(&format!("next_folder\t{}\n", data.next_folder_id));
     std::fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Serialized open-tab entry for session restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionTabKind {
+    Host,
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTab {
+    pub kind: SessionTabKind,
+    /// Present for `Host` tabs.
+    pub host_id: Option<u64>,
+    pub title: String,
+    pub split: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionData {
+    pub tabs: Vec<SessionTab>,
+    /// Index into `tabs` of the active tab.
+    pub active: Option<usize>,
+}
+
+const SESSION_HEADER: &str = "zzzterm-session\t1";
+
+/// Encodes session data into the stable text format (also used for change detection).
+pub fn encode_session(data: &SessionData) -> String {
+    let mut out = String::new();
+    out.push_str(SESSION_HEADER);
+    out.push('\n');
+    if let Some(idx) = data.active {
+        out.push_str(&format!("active\t{idx}\n"));
+    }
+    for tab in &data.tabs {
+        let kind = match tab.kind {
+            SessionTabKind::Host => "host",
+            SessionTabKind::Local => "local",
+        };
+        let host = tab.host_id.map(|v| v.to_string()).unwrap_or_default();
+        out.push_str(&format!(
+            "tab\t{kind}\t{host}\t{}\t{}\n",
+            u8::from(tab.split),
+            escape_field(&tab.title)
+        ));
+    }
+    out
+}
+
+pub fn save_session(data: &SessionData) -> Result<(), String> {
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, encode_session(data)).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Loads the session file; returns `None` when missing or unreadable/malformed.
+pub fn load_session() -> Option<SessionData> {
+    let text = std::fs::read_to_string(session_path()).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != SESSION_HEADER {
+        return None;
+    }
+    let mut data = SessionData::default();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts[0] {
+            "active" if parts.len() >= 2 => {
+                data.active = parts[1].parse::<usize>().ok();
+            }
+            "tab" if parts.len() >= 5 => {
+                let split = parse_bool(parts[3]);
+                let title = unescape_field(parts[4]);
+                match parts[1] {
+                    "host" => {
+                        let Some(host_id) = parts[2].parse::<u64>().ok() else {
+                            continue;
+                        };
+                        data.tabs.push(SessionTab {
+                            kind: SessionTabKind::Host,
+                            host_id: Some(host_id),
+                            title,
+                            split,
+                        });
+                    }
+                    "local" => data.tabs.push(SessionTab {
+                        kind: SessionTabKind::Local,
+                        host_id: None,
+                        title,
+                        split: false,
+                    }),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(idx) = data.active
+        && idx >= data.tabs.len()
+    {
+        data.active = None;
+    }
+    Some(data)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_str(s: &str) -> String {
+    format!("\"{}\"", json_escape(s))
+}
+
+fn json_opt_str(s: Option<&str>) -> String {
+    match s {
+        Some(v) => json_str(v),
+        None => "null".to_string(),
+    }
+}
+
+fn json_bool(b: bool) -> &'static str {
+    if b { "true" } else { "false" }
+}
+
+/// Writes a JSON export of the workspace (hosts + folders) to the config directory and
+/// returns the output path. When `include_secrets` is false, passwords/passphrases are omitted.
+pub fn export_workspace_json(
+    data: &WorkspaceData,
+    include_secrets: bool,
+) -> Result<PathBuf, String> {
+    let path = config_dir().join("workspace-export.json");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut out = String::from("{\n  \"version\": 1,\n");
+    out.push_str(&format!(
+        "  \"exported_secrets\": {},\n",
+        json_bool(include_secrets)
+    ));
+    out.push_str("  \"folders\": [\n");
+    for (i, f) in data.folders.iter().enumerate() {
+        let comma = if i + 1 < data.folders.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"id\": {}, \"name\": {}, \"parent_id\": {}, \"expanded\": {}}}{}\n",
+            f.id,
+            json_str(&f.name),
+            f.parent_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            json_bool(f.expanded),
+            comma
+        ));
+    }
+    out.push_str("  ],\n  \"hosts\": [\n");
+    for (i, h) in data.hosts.iter().enumerate() {
+        let comma = if i + 1 < data.hosts.len() { "," } else { "" };
+        let auth = match h.auth {
+            AuthMethod::Password => "password",
+            AuthMethod::PrivateKey => "private_key",
+            AuthMethod::Agent => "agent",
+        };
+        let forwards: Vec<String> = h.port_forwards.iter().map(|s| json_str(s)).collect();
+        let mut fields: Vec<String> = vec![
+            format!("\"id\": {}", h.id),
+            format!("\"name\": {}", json_str(&h.name)),
+            format!("\"host\": {}", json_str(&h.host)),
+            format!("\"port\": {}", h.port),
+            format!("\"username\": {}", json_str(&h.username)),
+            format!("\"auth\": {}", json_str(auth)),
+            format!("\"key_path\": {}", json_str(&h.key_path)),
+            format!("\"favorite\": {}", json_bool(h.favorite)),
+            format!("\"recent\": {}", json_bool(h.recent)),
+            format!(
+                "\"folder_id\": {}",
+                h.folder_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+            ),
+            format!("\"proxy\": {}", json_opt_str(h.proxy.as_deref())),
+            format!("\"port_forwards\": [{}]", forwards.join(", ")),
+            format!("\"keepalive\": {}", json_bool(h.keepalive)),
+            format!("\"accept_unknown_host\": {}", json_bool(h.accept_unknown_host)),
+            format!("\"startup_command\": {}", json_str(&h.startup_command)),
+            format!("\"last_used\": {}", h.last_used),
+        ];
+        if include_secrets {
+            fields.push(format!("\"password\": {}", json_str(&h.password)));
+            fields.push(format!(
+                "\"key_passphrase\": {}",
+                json_str(&h.key_passphrase)
+            ));
+        }
+        match &h.jump {
+            Some(j) => {
+                let mut jf = vec![
+                    format!("\"host\": {}", json_str(&j.host)),
+                    format!("\"port\": {}", j.port),
+                    format!("\"username\": {}", json_str(&j.username)),
+                ];
+                if include_secrets {
+                    jf.push(format!("\"password\": {}", json_str(&j.password)));
+                }
+                fields.push(format!("\"jump\": {{{}}}", jf.join(", ")));
+            }
+            None => fields.push("\"jump\": null".to_string()),
+        }
+        out.push_str(&format!("    {{{}}}{}\n", fields.join(", "), comma));
+    }
+    out.push_str("  ]\n}\n");
+    std::fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -389,6 +624,7 @@ mod tests {
             keepalive: false,
             accept_unknown_host: false,
             startup_command: "tmux attach || tmux".into(),
+            last_used: 1_700_000_000,
         };
         let data = WorkspaceData {
             hosts: vec![host],
@@ -426,6 +662,81 @@ mod tests {
         assert!(!h.keepalive);
         assert!(!h.accept_unknown_host);
         assert_eq!(h.startup_command, "tmux attach || tmux");
+        assert_eq!(h.last_used, 1_700_000_000);
+        set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_roundtrip_and_validation() {
+        let dir = temp_dir("session");
+        set_config_dir_override(Some(dir.clone()));
+        let data = SessionData {
+            tabs: vec![
+                SessionTab {
+                    kind: SessionTabKind::Host,
+                    host_id: Some(7),
+                    title: "web\tprod".into(),
+                    split: true,
+                },
+                SessionTab {
+                    kind: SessionTabKind::Local,
+                    host_id: None,
+                    title: "本地终端".into(),
+                    split: false,
+                },
+            ],
+            active: Some(1),
+        };
+        save_session(&data).unwrap();
+        assert_eq!(encode_session(&data), std::fs::read_to_string(session_path()).unwrap());
+        let loaded = load_session().unwrap();
+        assert_eq!(loaded, data);
+        set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exported_workspace_json_sanitizes_secrets_by_default() {
+        let dir = temp_dir("export");
+        set_config_dir_override(Some(dir.clone()));
+        let host = HostEntry {
+            id: 9,
+            name: "db".into(),
+            host: "db.internal".into(),
+            port: 22,
+            username: "dba".into(),
+            password: "super-secret-password".into(),
+            key_passphrase: "key-secret".into(),
+            auth: AuthMethod::Password,
+            jump: Some(JumpHostConfig {
+                host: "bastion".into(),
+                port: 22,
+                username: "jump".into(),
+                password: "jump-secret".into(),
+            }),
+            ..HostEntry::default()
+        };
+        let data = WorkspaceData {
+            hosts: vec![host],
+            folders: Vec::new(),
+            next_host_id: 10,
+            next_folder_id: 1002,
+        };
+        let path = export_workspace_json(&data, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"host\": \"db.internal\""));
+        assert!(text.contains("\"jump\": {"));
+        assert!(!text.contains("super-secret-password"));
+        assert!(!text.contains("key-secret"));
+        assert!(!text.contains("jump-secret"));
+        assert!(text.contains("\"exported_secrets\": false"));
+
+        let path2 = export_workspace_json(&data, true).unwrap();
+        let text2 = std::fs::read_to_string(&path2).unwrap();
+        assert!(text2.contains("super-secret-password"));
+        assert!(text2.contains("jump-secret"));
+        assert!(text2.contains("\"exported_secrets\": true"));
         set_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

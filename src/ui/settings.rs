@@ -211,9 +211,59 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
         Section::General => SettingsSection::new("settings-general-card", "启动与会话")
             .row(
                 SettingsRow::new("row-restore-session", "启动时恢复上次会话")
+                    .description("重启后恢复上次打开的标签页与分屏布局")
                     .switch(s.settings.restore_session, |s: &mut AppState, on| {
                         s.settings.restore_session = on;
                     })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-sort-recent", "侧栏按最近连接排序")
+                    .description("启用后主机按最近连接时间倒序排列")
+                    .switch(s.settings.sort_by_recent, |s: &mut AppState, on| {
+                        s.settings.sort_by_recent = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-export-secrets", "导出包含敏感信息")
+                    .description("默认脱敏（不导出密码与私钥口令）")
+                    .switch(s.settings.export_include_secrets, |s: &mut AppState, on| {
+                        s.settings.export_include_secrets = on;
+                    })
+                    .build(p),
+            )
+            .row(
+                SettingsRow::new("row-export-workspace", "导出工作区 JSON")
+                    .description("写入配置目录 workspace-export.json")
+                    .control(
+                        Button::new("导出")
+                            .size(anomaly_rune_ui::ButtonSize::Small)
+                            .tone(ButtonTone::GhostMuted)
+                            .key("settings-export-workspace")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                match s.export_workspace_file() {
+                                    Ok(path) => s.toasts.push(
+                                        Toast::success("工作区已导出").description(format!(
+                                            "{}（{}）",
+                                            path.display(),
+                                            if s.settings.export_include_secrets {
+                                                "包含敏感信息"
+                                            } else {
+                                                "已脱敏"
+                                            }
+                                        )),
+                                        tx,
+                                    ),
+                                    Err(e) => s.toasts.push(
+                                        Toast::danger("导出工作区失败").description(e),
+                                        tx,
+                                    ),
+                                };
+                                tx.instant();
+                            })
+                            .build(p),
+                    )
                     .build(p),
             )
             .row(
@@ -367,6 +417,22 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                     .build(p),
             )
             .row(
+                SettingsRow::new("row-ssh-config-path", "SSH 配置文件")
+                    .description("留空使用 ~/.ssh/config")
+                    .control(
+                        TextInput::new(&s.settings.ssh_config_path_edit)
+                            .placeholder("~/.ssh/config")
+                            .width(Some(0.0))
+                            .on_edit(|s: &mut AppState| {
+                                s.settings.ssh_config_path =
+                                    s.settings.ssh_config_path_edit.text.clone();
+                                &mut s.settings.ssh_config_path_edit
+                            })
+                            .build(p.k),
+                    )
+                    .build(p),
+            )
+            .row(
                 SettingsRow::new("row-known-hosts", "严格主机密钥校验")
                     .description("新连接默认值：启用后拒绝未记录在 known_hosts 中的主机密钥")
                     .switch(s.settings.strict_host_key, |s: &mut AppState, on| {
@@ -397,18 +463,36 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
             )
             .build(p),
         Section::Transfer => {
-            let conc_labels = ["1", "2", "3", "4"];
-            let conc_idx = (s.settings.sftp_concurrency.clamp(1, 4) - 1) as usize;
+            let conc_labels = ["1", "2", "3", "4", "6", "8"];
+            let conc_idx = match s.settings.sftp_concurrency {
+                1 => 0,
+                2 => 1,
+                3 => 2,
+                4 => 3,
+                6 => 4,
+                _ => 5,
+            };
             let conc_seg = Segmented::new("settings-conc-seg", &conc_labels, Some(conc_idx))
                 .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
-                    s.settings.sftp_concurrency = (idx + 1) as u32;
+                    s.settings.sftp_concurrency = [1u32, 2, 3, 4, 6, 8][idx.min(5)];
                     tx.instant();
                 })
                 .build(p);
+            let overwrite_labels = ["每次询问", "直接覆盖", "跳过"];
+            let overwrite_seg = Segmented::new(
+                "settings-overwrite-seg",
+                &overwrite_labels,
+                Some(s.settings.overwrite_policy.index()),
+            )
+            .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                s.settings.overwrite_policy = crate::model::OverwritePolicy::from_index(idx);
+                tx.instant();
+            })
+            .build(p);
             SettingsSection::new("settings-transfer-card", "传输设置")
                 .row(
-                    SettingsRow::new("row-sftp-conc", "SFTP 传输并发")
-                        .description("上传/下载在独立任务中并发执行（并发上限调度计划中）")
+                    SettingsRow::new("row-sftp-conc", "SFTP 传输并发上限")
+                        .description("同时运行的 SFTP 上传/下载数量；其余任务排队")
                         .control(conc_seg)
                         .build(p),
                 )
@@ -429,8 +513,9 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                         .build(p),
                 )
                 .row(
-                    SettingsRow::new("row-overwrite", "覆盖策略")
-                        .control(text("每次询问").font(p.meta()).color(p.muted()))
+                    SettingsRow::new("row-overwrite", "覆盖已有文件")
+                        .description("SFTP 下载/上传遇到同名文件时的处理方式")
+                        .control(overwrite_seg)
                         .build(p),
                 )
                 .build(p)

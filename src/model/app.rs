@@ -1,934 +1,31 @@
-//! Application state model from `docs/ui.md` (§1.3, §2.2, §3.2) and pure state transitions.
-//! No network awaits here; SSH handles are channel endpoints to background Tokio threads.
+//! Application state and pure state transitions.
 
-use std::path::Path;
-
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anomaly_rune_ui::{
-    ConfirmState, DensityProfile, MenuState, PaletteState, PickerState, ToastHost,
-};
-use rune::{Color, GridRow, TextEdit, Tx, Waker};
+use anomaly_rune_ui::{DensityProfile, MenuState, PaletteState, ToastHost};
+use rune::{Color, TextEdit, Tx, Waker};
 
 use crate::known_hosts::HostKeyPolicy;
-use crate::local_shell::LocalShell;
 use crate::theme::{self, ThemeMode};
-use crate::transport::{
-    SftpCommand, SftpEvent, SshAuth, SshSessionHandle, SshTarget, TransportEvent,
-    spawn_connection_test, spawn_ssh,
-};
-use crate::vt::{SearchHit, TermAppearance, VtTerm};
+use crate::transport::{SftpCommand, SftpEvent, SshAuth, SshTarget, spawn_connection_test};
+use crate::vt::MouseMode;
 use crate::zmodem::{ZmInitKind, ZmTransportEvent};
 
-pub type HostId = u64;
-pub type TabId = u64;
-pub type PaneId = u64;
-
-/// A node in the sidebar tree: either a folder (expandable) or a host (leaf).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarTreeNode {
-    Folder(HostId),
-    Host(HostId),
-}
-
-/// Drag payload carried between sidebar items during drag-and-drop reordering.
-#[derive(Clone, Debug)]
-pub enum DragItem {
-    Host(HostId),
-    Folder(HostId),
-}
-
-/// Current drag-over target in the sidebar tree, used for hover feedback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragTarget {
-    /// Hovering over a host item (insert before this host).
-    Host(HostId),
-    /// Hovering over a folder item (drop into this folder).
-    Folder(HostId),
-    /// Hovering over the empty list area (drop to root level).
-    Root,
-}
-
-pub const DEFAULT_COLS: u16 = 110;
-pub const DEFAULT_LINES: u16 = 30;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostStatus {
-    Connected,
-    Disconnected,
-    Connecting,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthMethod {
-    Password,
-    PrivateKey,
-    Agent,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JumpHostConfig {
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: String,
-}
-
-impl JumpHostConfig {
-    pub fn to_target(&self) -> SshTarget {
-        SshTarget {
-            host: self.host.clone(),
-            port: self.port,
-            username: self.username.clone(),
-            auth: SshAuth::Password(self.password.clone()),
-            cols: 100,
-            rows: 30,
-            keepalive_secs: Some(30),
-            interactive: true,
-            jump: None,
-            host_key_policy: HostKeyPolicy::default(),
-            proxy: None,
-            port_forwards: Vec::new(),
-            startup_command: None,
-        }
-    }
-}
-
-/// Parses `[user@]host[:port]` (including `[::1]:2222` and bare IPv6 hosts) into a jump config.
-/// Returns `None` for empty or malformed specs (bad port, missing host or username).
-pub fn parse_jump_spec(spec: &str, default_user: &str, password: &str) -> Option<JumpHostConfig> {
-    let s = spec.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (user, host_port) = match s.rsplit_once('@') {
-        Some((u, hp)) if !u.trim().is_empty() => (u.trim(), hp.trim()),
-        _ => (default_user.trim(), s),
-    };
-    if user.is_empty() || host_port.is_empty() {
-        return None;
-    }
-
-    let (host, port_str): (String, Option<&str>) = if let Some(rest) = host_port.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = rest[..end].to_string();
-        let tail = rest[end + 1..].trim();
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':')?)
-        };
-        (host, port)
-    } else if host_port.matches(':').count() == 1 {
-        let (h, p) = host_port.split_once(':').unwrap();
-        (h.to_string(), Some(p))
-    } else {
-        (host_port.to_string(), None)
-    };
-
-    let port = match port_str {
-        Some(p) => p.trim().parse::<u16>().ok().filter(|p| *p != 0)?,
-        None => 22,
-    };
-    if host.trim().is_empty() {
-        return None;
-    }
-    Some(JumpHostConfig {
-        host,
-        port,
-        username: user.to_string(),
-        password: password.to_string(),
-    })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderEntry {
-    pub id: HostId,
-    pub name: String,
-    pub parent_id: Option<HostId>,
-    pub expanded: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct HostEntry {
-    pub id: HostId,
-    pub name: String,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub auth: AuthMethod,
-    pub password: String,
-    pub key_path: String,
-    pub key_passphrase: String,
-    pub favorite: bool,
-    pub recent: bool,
-    pub status: HostStatus,
-    pub open_tab: Option<TabId>,
-    pub jump: Option<JumpHostConfig>,
-    /// Optional proxy: "socks5://host:port" or "http://host:port".
-    pub proxy: Option<String>,
-    /// Local port forwarding specs: "local_port:remote_host:remote_port".
-    pub port_forwards: Vec<String>,
-    /// Which folder this host belongs to (None = root level).
-    pub folder_id: Option<HostId>,
-    /// Send SSH keepalives every 30s while connected.
-    pub keepalive: bool,
-    /// Accept and remember unknown host keys (false = strict known_hosts).
-    pub accept_unknown_host: bool,
-    /// Optional command automatically run after the remote shell starts.
-    pub startup_command: String,
-}
-
-impl Default for HostEntry {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            name: String::new(),
-            host: String::new(),
-            port: 22,
-            username: String::new(),
-            auth: AuthMethod::Password,
-            password: String::new(),
-            key_path: String::new(),
-            key_passphrase: String::new(),
-            favorite: false,
-            recent: false,
-            status: HostStatus::Disconnected,
-            open_tab: None,
-            jump: None,
-            proxy: None,
-            port_forwards: Vec::new(),
-            folder_id: None,
-            keepalive: true,
-            accept_unknown_host: true,
-            startup_command: String::new(),
-        }
-    }
-}
-
-impl HostEntry {
-    pub fn to_target(&self, cols: u16, rows: u16) -> SshTarget {
-        let auth = match self.auth {
-            AuthMethod::Password => SshAuth::Password(self.password.clone()),
-            AuthMethod::PrivateKey => SshAuth::KeyFile {
-                path: self.key_path.clone().into(),
-                passphrase: (!self.key_passphrase.is_empty()).then(|| self.key_passphrase.clone()),
-            },
-            AuthMethod::Agent => SshAuth::Agent,
-        };
-        SshTarget {
-            host: self.host.clone(),
-            port: self.port,
-            username: self.username.clone(),
-            auth,
-            cols: cols as u32,
-            rows: rows as u32,
-            keepalive_secs: self.keepalive.then_some(30),
-            interactive: true,
-            jump: self.jump.as_ref().map(|j| Box::new(j.to_target())),
-            host_key_policy: if self.accept_unknown_host {
-                HostKeyPolicy::Accept
-            } else {
-                HostKeyPolicy::Strict
-            },
-            proxy: self.proxy.clone(),
-            port_forwards: self.port_forwards.clone(),
-            startup_command: (!self.startup_command.trim().is_empty())
-                .then(|| self.startup_command.trim().to_string()),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConnectionStatus {
-    Disconnected,
-    Connecting,
-    Connected,
-    Error(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ZmodemState {
-    Idle,
-    Offering,
-    Transferring { name: String, progress: f32 },
-    Finishing,
-    Error(String),
-}
-
-impl ZmodemState {
-    pub fn is_busy(&self) -> bool {
-        matches!(
-            self,
-            Self::Offering | Self::Transferring { .. } | Self::Finishing
-        )
-    }
-}
-
-/// Wraps the VT emulator (`alacritty_terminal::Term` inside `VtTerm`) plus the channel endpoints
-/// to its SSH session. Lives on the UI thread; only channel `.try_iter()`/`send` calls touch it.
-pub struct TermHandle {
-    pub vt: VtTerm,
-    pub session: Option<SshSessionHandle>,
-    pub rows: Vec<Rc<GridRow>>,
-    pub text_lines: Vec<String>,
-    pub cursor: (u16, u16),
-    pub cursor_visible: bool,
-    pub app_cursor: bool,
-    pub received_bytes: u64,
-    zm_events: Vec<ZmTransportEvent>,
-    sel_bg: Option<Color>,
-    /// Host key check result emitted after the SSH handshake (None = no check pending).
-    host_key_result: Option<crate::known_hosts::HostKeyCheckResult>,
-    /// Local shell process (set for local terminal tabs, None for SSH tabs).
-    local_shell: Option<LocalShell>,
-}
-
-impl TermHandle {
-    pub fn offline(
-        cols: u16,
-        lines: u16,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
-    ) -> Self {
-        let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
-            |_| {},
-        );
-        let mut me = Self {
-            vt,
-            session: None,
-            rows: Vec::new(),
-            text_lines: Vec::new(),
-            cursor: (0, 0),
-            cursor_visible: true,
-            app_cursor: false,
-            received_bytes: 0,
-            zm_events: Vec::new(),
-            sel_bg: None,
-            host_key_result: None,
-            local_shell: None,
-        };
-        me.refresh_snapshot();
-        me
-    }
-
-    pub fn ssh(
-        target: SshTarget,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
-        waker_slot: &Arc<Mutex<Option<Waker>>>,
-    ) -> Self {
-        let cols = target.cols as u16;
-        let lines = target.rows as u16;
-        let session = spawn_ssh(target);
-        Self::from_session(
-            session,
-            cols,
-            lines,
-            fg,
-            bg,
-            font_family,
-            scrollback_lines,
-            waker_slot,
-        )
-    }
-
-    pub fn from_session(
-        session: SshSessionHandle,
-        cols: u16,
-        lines: u16,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
-        waker_slot: &Arc<Mutex<Option<Waker>>>,
-    ) -> Self {
-        let cmd_tx = session.cmd_tx.clone();
-        let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
-            move |reply| {
-                let _ = cmd_tx.send(crate::transport::TransportCommand::Input(
-                    reply.into_bytes(),
-                ));
-            },
-        );
-        if let Ok(guard) = waker_slot.lock()
-            && let Some(waker) = guard.as_ref()
-            && let Ok(mut slot) = session.wake_cb.lock()
-        {
-            let w = waker.clone();
-            *slot = Some(Box::new(move || w()));
-        }
-        let mut me = Self {
-            vt,
-            session: Some(session),
-            rows: Vec::new(),
-            text_lines: Vec::new(),
-            cursor: (0, 0),
-            cursor_visible: true,
-            app_cursor: false,
-            received_bytes: 0,
-            zm_events: Vec::new(),
-            sel_bg: None,
-            host_key_result: None,
-            local_shell: None,
-        };
-        me.refresh_snapshot();
-        me
-    }
-
-    pub fn attach_waker(&self, waker: &Waker) {
-        if let Some(session) = &self.session
-            && let Ok(mut slot) = session.wake_cb.lock()
-        {
-            let w = waker.clone();
-            *slot = Some(Box::new(move || w()));
-        }
-    }
-
-    /// Creates a TermHandle backed by a local shell process (no SSH connection).
-    pub fn local_shell(
-        cols: u16,
-        lines: u16,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
-    ) -> Result<Self, String> {
-        let vt = VtTerm::new(
-            cols,
-            lines,
-            theme::FONT_SIZE,
-            theme::CELL_H,
-            font_family,
-            scrollback_lines,
-            fg,
-            bg,
-            |_| {},
-        );
-        let local_shell = LocalShell::spawn(cols, lines)?;
-        let mut me = Self {
-            vt,
-            session: None,
-            rows: Vec::new(),
-            text_lines: Vec::new(),
-            cursor: (0, 0),
-            cursor_visible: true,
-            app_cursor: false,
-            received_bytes: 0,
-            zm_events: Vec::new(),
-            sel_bg: None,
-            host_key_result: None,
-            local_shell: Some(local_shell),
-        };
-        me.refresh_snapshot();
-        Ok(me)
-    }
-
-    pub fn set_font_metrics(&mut self, font_size: f32, cell_h: f32) {
-        self.vt.set_font_metrics(font_size, cell_h);
-        self.refresh_snapshot();
-    }
-
-    pub fn refresh_snapshot(&mut self) {
-        let snap = self.vt.snapshot();
-        self.rows = snap.rows;
-        self.text_lines = snap.text_lines;
-        self.cursor = snap.cursor;
-        self.cursor_visible = snap.cursor_visible;
-        self.app_cursor = snap.app_cursor;
-    }
-
-    /// Applies terminal appearance (font, default colors, search highlight colors) to the VT.
-    pub fn apply_appearance(&mut self, appearance: TermAppearance) {
-        self.vt.apply_appearance(appearance);
-        self.refresh_snapshot();
-    }
-
-    /// Scrolls the terminal viewport (positive = older history lines).
-    pub fn scroll_lines(&mut self, delta: i32) -> bool {
-        if self.vt.scroll_lines(delta) {
-            self.refresh_snapshot();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn scroll_to_bottom(&mut self) -> bool {
-        if self.vt.scroll_to_bottom() {
-            self.refresh_snapshot();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn scroll_to_line(&mut self, line: i32) -> bool {
-        if self.vt.scroll_to_line(line) {
-            self.refresh_snapshot();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn pump(&mut self, conn: &mut ConnectionStatus) -> bool {
-        let mut changed = false;
-        // SSH session events.
-        let events: Vec<TransportEvent> = match &self.session {
-            Some(session) => session.event_rx.try_iter().collect(),
-            None => Vec::new(),
-        };
-        if !events.is_empty() {
-            changed = true;
-            for ev in events {
-                match ev {
-                    TransportEvent::Connected => *conn = ConnectionStatus::Connected,
-                    TransportEvent::Output(bytes) => {
-                        self.received_bytes += bytes.len() as u64;
-                        self.vt.feed(&bytes);
-                    }
-                    TransportEvent::Disconnected(_) => *conn = ConnectionStatus::Disconnected,
-                    TransportEvent::Error(msg) => *conn = ConnectionStatus::Error(msg),
-                    TransportEvent::Zmodem(zm) => self.zm_events.push(zm),
-                    TransportEvent::HostKey(result) => {
-                        self.host_key_result = Some(result);
-                    }
-                }
-            }
-        }
-        // Local shell output.
-        if let Some(shell) = &mut self.local_shell {
-            for bytes in shell.drain_output() {
-                self.received_bytes += bytes.len() as u64;
-                self.vt.feed(&bytes);
-                changed = true;
-            }
-        }
-        if changed {
-            self.refresh_snapshot();
-        }
-        changed
-    }
-
-    pub fn send_input(&self, bytes: Vec<u8>) {
-        if let Some(session) = &self.session {
-            session.send_input(bytes.clone());
-        }
-        if let Some(shell) = &self.local_shell {
-            shell.send_input(&bytes);
-        }
-    }
-
-    pub fn feed(&mut self, bytes: &[u8]) {
-        self.received_bytes += bytes.len() as u64;
-        self.vt.feed(bytes);
-        self.refresh_snapshot();
-    }
-
-    pub fn resize(&mut self, cols: u16, lines: u16) {
-        if self.vt.cols() == cols && self.vt.lines() == lines {
-            return;
-        }
-        self.vt.resize(cols, lines);
-        if let Some(session) = &self.session {
-            session.send_resize(cols as u32, lines as u32);
-        }
-        self.refresh_snapshot();
-    }
-
-    pub fn disconnect(&self) {
-        if let Some(session) = &self.session {
-            session.disconnect();
-        }
-    }
-
-    pub fn set_selection_highlight(&mut self, color: Option<Color>) {
-        let changed = self.sel_bg != color;
-        self.sel_bg = color;
-        if changed || color.is_none() {
-            self.vt.set_selection_highlight(color);
-            self.refresh_snapshot();
-        }
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.set_selection_highlight(None);
-    }
-
-    /// Starts a mouse-drag text selection at a displayed cell of this pane.
-    pub fn begin_pointer_selection(&mut self, row: u16, col: u16) {
-        self.sel_bg = None;
-        self.vt.begin_pointer_selection(row, col);
-        self.refresh_snapshot();
-    }
-
-    pub fn update_pointer_selection(&mut self, row: u16, col: u16) -> bool {
-        if self.vt.update_pointer_selection(row, col) {
-            self.refresh_snapshot();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn finish_pointer_selection(&mut self, row: u16, col: u16) -> bool {
-        let changed = self.vt.finish_pointer_selection(row, col);
-        if changed {
-            self.refresh_snapshot();
-        }
-        changed
-    }
-
-    pub fn selection_text(&self) -> Option<String> {
-        self.vt.selection_text()
-    }
-
-    pub fn has_pointer_selection(&self) -> bool {
-        self.vt.has_pointer_selection()
-    }
-
-    pub fn drain_sftp(&self) -> Vec<SftpEvent> {
-        match &self.session {
-            Some(session) => session.sftp_event_rx.try_iter().collect(),
-            None => Vec::new(),
-        }
-    }
-
-    pub fn drain_zm(&mut self) -> Vec<ZmTransportEvent> {
-        std::mem::take(&mut self.zm_events)
-    }
-}
-
-pub struct TabState {
-    pub id: TabId,
-    pub title: String,
-    pub conn: ConnectionStatus,
-    pub term: TermHandle,
-    /// Right pane when split is enabled (independent VT + SSH channel).
-    pub term_right: Option<TermHandle>,
-    pub conn_right: Option<ConnectionStatus>,
-    pub sftp: TabSftpState,
-    pub sftp_enabled: bool,
-    pub split: bool,
-    /// Which pane receives keyboard/paste/search actions when split.
-    pub focus_right: bool,
-    pub cols: u16,
-    pub lines: u16,
-    pub zmodem: ZmodemState,
-    pub zmodem_detail: String,
-    pub zmodem_speed: String,
-    pub zmodem_notice: Option<String>,
-    zm_cfg_sent: Option<(bool, String)>,
-    pub target_label: String,
-    pub username_host: String,
-    /// Original SSH target (when connected via SSH); used by "复制标签页" to open a fresh connection.
-    pub source_target: Option<SshTarget>,
-    pub sel_all: bool,
-    /// Terminal search state.
-    pub search_query: Option<String>,
-    /// Search hits across scrollback + visible screen for the focused pane.
-    pub search_matches: Vec<SearchHit>,
-    /// Index into `search_matches` for the currently highlighted match.
-    pub search_current: usize,
-    /// Trigger engine for output pattern matching and auto-actions.
-    pub triggers: crate::trigger::TriggerEngine,
-}
-
-impl TabState {
-    /// Returns the terminal handle that currently owns input focus (left pane by default).
-    pub fn focused_term(&self) -> &TermHandle {
-        if self.focus_right
-            && let Some(right) = &self.term_right
-        {
-            return right;
-        }
-        &self.term
-    }
-
-    pub fn focused_term_mut(&mut self) -> &mut TermHandle {
-        if self.focus_right
-            && let Some(right) = self.term_right.as_mut()
-        {
-            return right;
-        }
-        &mut self.term
-    }
-
-    /// Switches split focus; ignored when the tab is not split.
-    pub fn set_focus_right(&mut self, right: bool) {
-        self.focus_right = right && self.term_right.is_some();
-    }
-
-    /// Starts a search over scrollback + visible screen of the focused pane and jumps to
-    /// the first match.
-    pub fn start_search(&mut self, query: String) {
-        self.search_query = Some(query.clone());
-        self.search_matches = self.focused_term().vt.search(&query);
-        self.search_current = 0;
-        self.jump_to_search_current();
-    }
-
-    /// Moves to the next search match.
-    pub fn find_next(&mut self) -> bool {
-        if self.search_matches.is_empty() {
-            return false;
-        }
-        self.search_current = (self.search_current + 1) % self.search_matches.len();
-        self.jump_to_search_current();
-        true
-    }
-
-    /// Moves to the previous search match.
-    pub fn find_previous(&mut self) -> bool {
-        if self.search_matches.is_empty() {
-            return false;
-        }
-        self.search_current = if self.search_current == 0 {
-            self.search_matches.len() - 1
-        } else {
-            self.search_current - 1
-        };
-        self.jump_to_search_current();
-        true
-    }
-
-    /// Clears the current search and removes highlights.
-    pub fn clear_search(&mut self) {
-        self.search_query = None;
-        self.search_matches.clear();
-        self.search_current = 0;
-        let term = self.focused_term_mut();
-        term.vt.clear_search_highlights();
-        term.refresh_snapshot();
-    }
-
-    /// Re-runs the active query after new output arrives, preserving the current match line
-    /// when possible (does not move the viewport).
-    pub fn refresh_search_after_output(&mut self) {
-        let Some(query) = self.search_query.clone() else {
-            return;
-        };
-        let hits = self.focused_term().vt.search(&query);
-        if hits == self.search_matches {
-            return;
-        }
-        let current_line = self
-            .search_matches
-            .get(self.search_current)
-            .map(|h| h.line);
-        self.search_matches = hits;
-        if let Some(line) = current_line
-            && let Some(idx) = self.search_matches.iter().position(|h| h.line == line)
-        {
-            self.search_current = idx;
-        } else if self.search_matches.is_empty() {
-            self.search_current = 0;
-        } else {
-            self.search_current = self.search_current.min(self.search_matches.len() - 1);
-        }
-        self.sync_search_highlights();
-    }
-
-    fn jump_to_search_current(&mut self) {
-        if let Some(hit) = self.search_matches.get(self.search_current).copied() {
-            self.focused_term_mut().scroll_to_line(hit.line);
-        }
-        self.sync_search_highlights();
-    }
-
-    fn sync_search_highlights(&mut self) {
-        let current = if self.search_matches.is_empty() {
-            None
-        } else {
-            Some(self.search_current.min(self.search_matches.len() - 1))
-        };
-        let hits = self.search_matches.clone();
-        let term = self.focused_term_mut();
-        term.vt.set_search_highlights(&hits, current);
-        term.refresh_snapshot();
-    }
-}
-
-/// Applies terminal appearance derived from settings + palette to one terminal handle.
-fn apply_term_style(term: &mut TermHandle, settings: &SettingsState, palette: &theme::Palette) {
-    term.vt
-        .set_pointer_selection_bg(palette.accent.alpha(0.28));
-    term.apply_appearance(TermAppearance {
-        font_size: settings.terminal_font_size(),
-        cell_h: settings.terminal_cell_h(),
-        font_family: settings.font_family.clone(),
-        fg: palette.text,
-        bg: palette.bg,
-        search_match_bg: palette.warning.alpha(0.32),
-        search_current_bg: palette.accent.alpha(0.62),
-        scrollback_lines: settings.scrollback_lines,
-    });
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileKind {
-    Dir,
-    File,
-}
-
-#[derive(Clone, Debug)]
-pub struct FileEntry {
-    pub kind: FileKind,
-    pub name: String,
-    pub meta: String,
-}
-
-/// Panel-level SFTP controls (visibility and local transfer form inputs).
-#[derive(Clone, Debug)]
-pub struct SftpState {
-    pub open: bool,
-    pub upload_edit: TextEdit,
-    pub zmodem_upload_edit: TextEdit,
-    pub download_dir: String,
-}
-
-impl Default for SftpState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            upload_edit: TextEdit::new(""),
-            zmodem_upload_edit: TextEdit::new(""),
-            download_dir: crate::store::home_dir()
-                .map(|h| h.join("Downloads").to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    std::env::temp_dir()
-                        .join("zzzterm-downloads")
-                        .to_string_lossy()
-                        .into_owned()
-                }),
-        }
-    }
-}
-
-/// Per-tab SFTP directory view state, driven by the tab's own SFTP subsystem channel.
-#[derive(Clone, Debug, Default)]
-pub struct TabSftpState {
-    pub ready: bool,
-    pub home: String,
-    pub cwd: String,
-    pub files: Vec<FileEntry>,
-    pub selected: Option<usize>,
-    pub loading: bool,
-    pub initial_requested: bool,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TransferStatus {
-    Running,
-    Done,
-    Cancelled,
-    Failed(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct TransferState {
-    pub id: u64,
-    pub tab_id: TabId,
-    pub name: String,
-    pub is_upload: bool,
-    pub progress: f32,
-    pub speed: String,
-    pub eta: String,
-    pub status: TransferStatus,
-}
-
-pub fn posix_join(dir: &str, name: &str) -> String {
-    if dir.is_empty() || dir == "/" {
-        format!("/{name}")
-    } else {
-        format!("{}/{name}", dir.trim_end_matches('/'))
-    }
-}
-
-pub fn posix_parent(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) | None => "/".to_string(),
-        Some(idx) => trimmed[..idx].to_string(),
-    }
-}
-
-/// Breadcrumb `(label, absolute_path)` list for a POSIX directory path.
-pub fn sftp_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
-    let mut out = vec![("/".to_string(), "/".to_string())];
-    let mut acc = String::new();
-    for seg in cwd.split('/').filter(|s| !s.is_empty()) {
-        acc.push('/');
-        acc.push_str(seg);
-        out.push((seg.to_string(), acc.clone()));
-    }
-    out
-}
-
-pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    if v >= 100.0 {
-        format!("{v:.0} {}", UNITS[unit])
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
-    }
-}
-
-fn transfer_eta(total: u64, transferred: u64, bps: f64) -> String {
-    if total == 0 || bps < 1.0 {
-        return "计算中…".to_string();
-    }
-    let remaining = total.saturating_sub(transferred) as f64 / bps;
-    if remaining < 1.0 {
-        "<1s".to_string()
-    } else if remaining < 60.0 {
-        format!("{}s", remaining.round() as u64)
-    } else {
-        format!(
-            "{}m{}s",
-            (remaining / 60.0) as u64,
-            (remaining % 60.0) as u64
-        )
-    }
-}
+use super::dialogs::*;
+use super::form::*;
+use super::hosts::*;
+use super::sftp::*;
+use super::settings::*;
+use super::terminal::{
+    TermHandle, TabState, apply_term_style, local_username, now_unix, valid_sftp_name,
+};
 
 pub struct MainState {
     pub hosts: Vec<HostEntry>,
     pub folders: Vec<FolderEntry>,
     pub host_filter: String,
     pub host_filter_edit: TextEdit,
+    pub quick_connect_edit: TextEdit,
     pub tabs: Vec<TabState>,
     pub active_tab: Option<TabId>,
     pub sftp: SftpState,
@@ -942,677 +39,13 @@ pub struct MainState {
     pub drag_target: Option<DragTarget>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Section {
-    General,
-    #[default]
-    Appearance,
-    Terminal,
-    Ssh,
-    Transfer,
-    Shortcuts,
-    About,
-}
-
-impl Section {
-    pub const ALL: [Section; 7] = [
-        Self::General,
-        Self::Appearance,
-        Self::Terminal,
-        Self::Ssh,
-        Self::Transfer,
-        Self::Shortcuts,
-        Self::About,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::General => "通用",
-            Self::Appearance => "外观",
-            Self::Terminal => "终端",
-            Self::Ssh => "SSH",
-            Self::Transfer => "传输",
-            Self::Shortcuts => "快捷键",
-            Self::About => "关于",
-        }
-    }
-
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|s| *s == self).unwrap_or(1)
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::Appearance)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColorScheme {
-    #[default]
-    TokyoNight,
-    TokyoDay,
-    SolarizedDark,
-}
-
-impl ColorScheme {
-    pub const ALL: [ColorScheme; 3] = [Self::TokyoNight, Self::TokyoDay, Self::SolarizedDark];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::TokyoNight => "东京之夜 (深色)",
-            Self::TokyoDay => "东京之夜 (浅色)",
-            Self::SolarizedDark => "Solarized 深色",
-        }
-    }
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::TokyoNight => 0,
-            Self::TokyoDay => 1,
-            Self::SolarizedDark => 2,
-        }
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::TokyoNight)
-    }
-}
-
-pub struct SettingsState {
-    pub active_section: Section,
-    pub theme: ThemeMode,
-    pub density: DensityProfile,
-    pub ui_scale: f32,
-    pub show_status_bar: bool,
-    pub frosted_sidebar: bool,
-    pub sidebar_width: u32,
-    pub scale_picker: PickerState,
-    pub sidebar_width_picker: PickerState,
-    pub reset_confirm: ConfirmState,
-    // General
-    pub restore_session: bool,
-    pub check_updates: bool,
-    // Terminal
-    pub cursor_blink: bool,
-    pub cursor_shape_idx: usize,
-    pub font_family: String,
-    pub font_size: f32,
-    pub scrollback_lines: u32,
-    pub color_scheme: ColorScheme,
-    pub encoding: String,
-    // Temporary edit fields for numeric terminal settings
-    pub font_size_edit: TextEdit,
-    pub scrollback_edit: TextEdit,
-    pub font_family_edit: TextEdit,
-    pub encoding_edit: TextEdit,
-    // SSH
-    pub keepalive: bool,
-    pub agent_forwarding: bool,
-    pub strict_host_key: bool,
-    // Transfer
-    pub zmodem_enabled: bool,
-    pub sftp_concurrency: u32,
-}
-
-impl Default for SettingsState {
-    fn default() -> Self {
-        Self {
-            active_section: Section::Appearance,
-            theme: ThemeMode::Dark,
-            density: DensityProfile::Workspace,
-            ui_scale: 1.0,
-            show_status_bar: true,
-            frosted_sidebar: false,
-            sidebar_width: 220,
-            scale_picker: PickerState::default(),
-            sidebar_width_picker: PickerState::default(),
-            reset_confirm: ConfirmState::Idle,
-            restore_session: true,
-            check_updates: true,
-            cursor_blink: true,
-            cursor_shape_idx: 0,
-            font_family: crate::theme::MONO_STACK.to_string(),
-            font_size: 14.0,
-            scrollback_lines: 5000,
-            color_scheme: ColorScheme::TokyoNight,
-            encoding: "UTF-8".to_string(),
-            font_size_edit: TextEdit::new("14.0"),
-            scrollback_edit: TextEdit::new("5000"),
-            font_family_edit: TextEdit::new(crate::theme::MONO_STACK),
-            encoding_edit: TextEdit::new("UTF-8"),
-            keepalive: true,
-            agent_forwarding: false,
-            strict_host_key: false,
-            zmodem_enabled: true,
-            sftp_concurrency: 3,
-        }
-    }
-}
-
-impl SettingsState {
-    pub fn reset_section(&mut self, section: Section) {
-        let def = Self::default();
-        match section {
-            Section::General => {
-                self.restore_session = def.restore_session;
-                self.check_updates = def.check_updates;
-            }
-            Section::Appearance => {
-                self.theme = def.theme;
-                self.density = def.density;
-                self.ui_scale = def.ui_scale;
-                self.show_status_bar = def.show_status_bar;
-                self.frosted_sidebar = def.frosted_sidebar;
-                self.sidebar_width = def.sidebar_width;
-            }
-            Section::Terminal => {
-                self.cursor_blink = def.cursor_blink;
-                self.cursor_shape_idx = def.cursor_shape_idx;
-                self.font_family = def.font_family.clone();
-                self.font_size = def.font_size;
-                self.scrollback_lines = def.scrollback_lines;
-                self.color_scheme = def.color_scheme;
-                self.encoding = def.encoding.clone();
-                self.font_size_edit = def.font_size_edit.clone();
-                self.scrollback_edit = def.scrollback_edit.clone();
-                self.font_family_edit = def.font_family_edit.clone();
-                self.encoding_edit = def.encoding_edit.clone();
-            }
-            Section::Ssh => {
-                self.keepalive = def.keepalive;
-                self.agent_forwarding = def.agent_forwarding;
-                self.strict_host_key = def.strict_host_key;
-            }
-            Section::Transfer => {
-                self.zmodem_enabled = def.zmodem_enabled;
-                self.sftp_concurrency = def.sftp_concurrency;
-            }
-            Section::Shortcuts | Section::About => {}
-        }
-    }
-
-    pub fn save_path() -> Option<std::path::PathBuf> {
-        Some(crate::store::settings_path())
-    }
-
-    /// Overrides the per-thread config directory (used by headless tests to isolate state).
-    pub fn set_config_dir_override(dir: Option<std::path::PathBuf>) {
-        crate::store::set_config_dir_override(dir);
-    }
-
-    /// Effective terminal font size in points (`font_size` scaled by UI scale).
-    pub fn terminal_font_size(&self) -> f32 {
-        self.font_size * self.ui_scale
-    }
-
-    /// Effective terminal cell width used by both `El::grid` and layout measurement.
-    pub fn terminal_cell_w(&self) -> f32 {
-        theme::CELL_W * self.ui_scale * (self.font_size / theme::FONT_SIZE)
-    }
-
-    /// Effective terminal cell height used by both `El::grid` and layout measurement.
-    pub fn terminal_cell_h(&self) -> f32 {
-        theme::CELL_H * self.ui_scale * (self.font_size / theme::FONT_SIZE)
-    }
-
-    pub fn persist(&self) -> Result<(), String> {
-        let Some(path) = Self::save_path() else {
-            return Err("HOME not set".into());
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let body = format!(
-            "theme={}\ndensity={}\nui_scale={}\nshow_status_bar={}\nfrosted_sidebar={}\nsidebar_width={}\n\
-             restore_session={}\ncheck_updates={}\ncursor_blink={}\ncursor_shape_idx={}\nfont_size={}\nscrollback_lines={}\n\
-             font_family={}\ncolor_scheme={}\nencoding={}\n\
-             keepalive={}\nagent_forwarding={}\nstrict_host_key={}\nzmodem_enabled={}\nsftp_concurrency={}\n",
-            self.theme.index(),
-            theme::density_index(self.density),
-            self.ui_scale,
-            self.show_status_bar as u8,
-            self.frosted_sidebar as u8,
-            self.sidebar_width,
-            self.restore_session as u8,
-            self.check_updates as u8,
-            self.cursor_blink as u8,
-            self.cursor_shape_idx,
-            self.font_size,
-            self.scrollback_lines,
-            self.font_family,
-            self.color_scheme.index(),
-            self.encoding,
-            self.keepalive as u8,
-            self.agent_forwarding as u8,
-            self.strict_host_key as u8,
-            self.zmodem_enabled as u8,
-            self.sftp_concurrency,
-        );
-        std::fs::write(path, body).map_err(|e| e.to_string())
-    }
-
-    pub fn load() -> Self {
-        let mut s = Self::default();
-        if let Some(path) = Self::save_path()
-            && let Ok(text) = std::fs::read_to_string(path)
-        {
-            for line in text.lines() {
-                let Some((k, v)) = line.split_once('=') else {
-                    continue;
-                };
-                match k {
-                    "theme" => {
-                        if let Ok(i) = v.parse::<usize>() {
-                            s.theme = ThemeMode::from_index(i);
-                        }
-                    }
-                    "density" => {
-                        if let Ok(i) = v.parse::<usize>() {
-                            s.density = theme::density_from_index(i);
-                        }
-                    }
-                    "ui_scale" => {
-                        if let Ok(f) = v.parse::<f32>()
-                            && (0.5..=3.0).contains(&f)
-                        {
-                            s.ui_scale = f;
-                        }
-                    }
-                    "show_status_bar" => s.show_status_bar = v == "1",
-                    "frosted_sidebar" => s.frosted_sidebar = v == "1",
-                    "sidebar_width" => {
-                        if let Ok(w) = v.parse::<u32>()
-                            && (180..=320).contains(&w)
-                        {
-                            s.sidebar_width = w;
-                        }
-                    }
-                    "restore_session" => s.restore_session = v == "1",
-                    "check_updates" => s.check_updates = v == "1",
-                    "cursor_blink" => s.cursor_blink = v == "1",
-                    "cursor_shape_idx" => {
-                        if let Ok(i) = v.parse::<usize>() {
-                            s.cursor_shape_idx = i.min(2);
-                        }
-                    }
-                    "font_size" => {
-                        if let Ok(f) = v.parse::<f32>() {
-                            s.font_size = f;
-                        }
-                    }
-                    "scrollback_lines" => {
-                        if let Ok(n) = v.parse::<u32>() {
-                            s.scrollback_lines = n;
-                        }
-                    }
-                    "font_family" => {
-                        s.font_family = v.to_string();
-                    }
-                    "color_scheme" => {
-                        if let Ok(i) = v.parse::<usize>() {
-                            s.color_scheme = ColorScheme::from_index(i);
-                        }
-                    }
-                    "encoding" => {
-                        s.encoding = v.to_string();
-                    }
-                    "keepalive" => s.keepalive = v == "1",
-                    "agent_forwarding" => s.agent_forwarding = v == "1",
-                    "strict_host_key" => s.strict_host_key = v == "1",
-                    "zmodem_enabled" => s.zmodem_enabled = v == "1",
-                    "sftp_concurrency" => {
-                        if let Ok(n) = v.parse::<u32>() {
-                            s.sftp_concurrency = n.clamp(1, 16);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        s
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FormErrors {
-    pub host: Option<String>,
-    pub port: Option<String>,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub key_path: Option<String>,
-    pub jump: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum TestStatus {
-    Idle,
-    Testing,
-    Ok,
-    Failed(String),
-}
-
-pub struct NewConnectionForm {
-    pub name: TextEdit,
-    pub host: TextEdit,
-    pub port: TextEdit,
-    pub username: TextEdit,
-    pub auth: AuthMethod,
-    pub password: TextEdit,
-    pub save_to_keychain: bool,
-    pub key_path: TextEdit,
-    pub key_passphrase: TextEdit,
-    pub advanced_open: bool,
-    pub proxy: TextEdit,
-    pub jump_spec: TextEdit,
-    pub jump_password: TextEdit,
-    pub port_forward: TextEdit,
-    pub keepalive: bool,
-    pub accept_unknown_host: bool,
-    pub startup_command: TextEdit,
-    /// `Some(id)` when editing an existing saved host; `None` when creating a new one.
-    pub editing: Option<HostId>,
-    pub test_status: TestStatus,
-    pub errors: FormErrors,
-    pub confirm_close: ConfirmState,
-    pub test_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-    baseline: String,
-}
-
-impl NewConnectionForm {
-    pub fn new() -> Self {
-        let mut f = Self {
-            name: TextEdit::new(""),
-            host: TextEdit::new(""),
-            port: TextEdit::new("22"),
-            username: TextEdit::new(""),
-            auth: AuthMethod::Password,
-            password: TextEdit::new(""),
-            save_to_keychain: false,
-            key_path: TextEdit::new(""),
-            key_passphrase: TextEdit::new(""),
-            advanced_open: false,
-            proxy: TextEdit::new(""),
-            jump_spec: TextEdit::new(""),
-            jump_password: TextEdit::new(""),
-            port_forward: TextEdit::new(""),
-            keepalive: true,
-            accept_unknown_host: true,
-            startup_command: TextEdit::new(""),
-            editing: None,
-            test_status: TestStatus::Idle,
-            errors: FormErrors::default(),
-            confirm_close: ConfirmState::Idle,
-            test_rx: None,
-            baseline: String::new(),
-        };
-        f.baseline = f.fingerprint();
-        f
-    }
-
-    pub fn from_host(h: &HostEntry) -> Self {
-        let (jump_spec, jump_password) = match &h.jump {
-            Some(j) => (
-                format!("{}@{}:{}", j.username, j.host, j.port),
-                j.password.clone(),
-            ),
-            None => (String::new(), String::new()),
-        };
-        let mut f = Self {
-            name: TextEdit::new(h.name.clone()),
-            host: TextEdit::new(h.host.clone()),
-            port: TextEdit::new(h.port.to_string()),
-            username: TextEdit::new(h.username.clone()),
-            auth: h.auth,
-            password: TextEdit::new(h.password.clone()),
-            key_path: TextEdit::new(h.key_path.clone()),
-            key_passphrase: TextEdit::new(h.key_passphrase.clone()),
-            jump_spec: TextEdit::new(jump_spec),
-            jump_password: TextEdit::new(jump_password),
-            proxy: TextEdit::new(h.proxy.clone().unwrap_or_default()),
-            port_forward: TextEdit::new(h.port_forwards.join("; ")),
-            keepalive: h.keepalive,
-            accept_unknown_host: h.accept_unknown_host,
-            startup_command: TextEdit::new(h.startup_command.clone()),
-            editing: Some(h.id),
-            ..Self::new()
-        };
-        f.baseline = f.fingerprint();
-        f
-    }
-
-    pub fn fingerprint(&self) -> String {
-        [
-            self.name.text.as_str(),
-            self.host.text.as_str(),
-            self.port.text.as_str(),
-            self.username.text.as_str(),
-            self.password.text.as_str(),
-            self.key_path.text.as_str(),
-            self.key_passphrase.text.as_str(),
-            self.proxy.text.as_str(),
-            self.jump_spec.text.as_str(),
-            self.jump_password.text.as_str(),
-            self.port_forward.text.as_str(),
-            self.startup_command.text.as_str(),
-        ]
-        .join("\u{1f}")
-            + &format!(
-                "|{:?}|{}|{}|{}|{}",
-                self.auth,
-                self.save_to_keychain,
-                self.keepalive,
-                self.accept_unknown_host,
-                self.advanced_open
-            )
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.fingerprint() != self.baseline
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.baseline = self.fingerprint();
-        self.confirm_close.disarm();
-    }
-
-    pub fn validate(&mut self) -> bool {
-        let host = self.host.text.trim();
-        let port_num = self
-            .port
-            .text
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0);
-        let username = self.username.text.trim();
-        self.errors.host = host.is_empty().then(|| "主机地址不能为空".to_string());
-        self.errors.port = port_num
-            .is_none()
-            .then(|| "端口须为 1–65535 的整数".to_string());
-        self.errors.username = username.is_empty().then(|| "用户名不能为空".to_string());
-        // Password may be left empty: interactive login prompts for it inside the terminal.
-        self.errors.password = None;
-        self.errors.key_path = match self.auth {
-            AuthMethod::PrivateKey => {
-                let p = self.key_path.text.trim();
-                if p.is_empty() {
-                    Some("私钥路径不能为空".to_string())
-                } else if !Path::new(p).is_file() {
-                    Some("私钥文件不存在".to_string())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        self.errors.jump = if self.jump_spec.text.trim().is_empty() {
-            None
-        } else {
-            parse_jump_spec(
-                &self.jump_spec.text,
-                username,
-                self.jump_password.text.as_str(),
-            )
-            .is_none()
-            .then(|| "跳板机格式须为 [user@]host[:port]".to_string())
-        };
-        self.errors.host.is_none()
-            && self.errors.port.is_none()
-            && self.errors.username.is_none()
-            && self.errors.password.is_none()
-            && self.errors.key_path.is_none()
-            && self.errors.jump.is_none()
-    }
-
-    pub fn to_target(&self, cols: u16, rows: u16) -> Option<SshTarget> {
-        let port = self
-            .port
-            .text
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0)?;
-        let host = self.host.text.trim();
-        let username = self.username.text.trim();
-        if host.is_empty() || username.is_empty() {
-            return None;
-        }
-        let auth = match self.auth {
-            AuthMethod::Password => SshAuth::Password(self.password.text.clone()),
-            AuthMethod::PrivateKey => {
-                let path = self.key_path.text.trim();
-                if !Path::new(path).is_file() {
-                    return None;
-                }
-                SshAuth::KeyFile {
-                    path: path.into(),
-                    passphrase: (!self.key_passphrase.text.is_empty())
-                        .then(|| self.key_passphrase.text.clone()),
-                }
-            }
-            AuthMethod::Agent => SshAuth::Agent,
-        };
-        let jump = if self.jump_spec.text.trim().is_empty() {
-            None
-        } else {
-            let j = parse_jump_spec(
-                &self.jump_spec.text,
-                username,
-                self.jump_password.text.as_str(),
-            )?;
-            Some(Box::new(j.to_target()))
-        };
-        Some(SshTarget {
-            host: host.to_string(),
-            port,
-            username: username.to_string(),
-            auth,
-            cols: cols as u32,
-            rows: rows as u32,
-            keepalive_secs: self.keepalive.then_some(30),
-            interactive: true,
-            jump,
-            host_key_policy: if self.accept_unknown_host {
-                HostKeyPolicy::Accept
-            } else {
-                HostKeyPolicy::Strict
-            },
-            proxy: if self.proxy.text.trim().is_empty() {
-                None
-            } else {
-                Some(self.proxy.text.trim().to_string())
-            },
-            port_forwards: if self.port_forward.text.trim().is_empty() {
-                Vec::new()
-            } else {
-                self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
-            },
-            startup_command: (!self.startup_command.text.trim().is_empty())
-                .then(|| self.startup_command.text.trim().to_string()),
-        })
-    }
-
-    pub fn to_host_entry(&self, id: HostId) -> Option<HostEntry> {
-        let port = self
-            .port
-            .text
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0)?;
-        let name = {
-            let n = self.name.text.trim();
-            if n.is_empty() {
-                format!("{}@{}", self.username.text.trim(), self.host.text.trim())
-            } else {
-                n.to_string()
-            }
-        };
-        let jump = parse_jump_spec(
-            &self.jump_spec.text,
-            self.username.text.trim(),
-            self.jump_password.text.as_str(),
-        );
-        Some(HostEntry {
-            id,
-            name,
-            host: self.host.text.trim().to_string(),
-            port,
-            username: self.username.text.trim().to_string(),
-            auth: self.auth,
-            password: self.password.text.clone(),
-            key_path: self.key_path.text.clone(),
-            key_passphrase: self.key_passphrase.text.clone(),
-            favorite: true,
-            recent: true,
-            status: HostStatus::Disconnected,
-            open_tab: None,
-            folder_id: None,
-            jump,
-            proxy: if self.proxy.text.trim().is_empty() {
-                None
-            } else {
-                Some(self.proxy.text.trim().to_string())
-            },
-            port_forwards: if self.port_forward.text.trim().is_empty() {
-                Vec::new()
-            } else {
-                self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
-            },
-            keepalive: self.keepalive,
-            accept_unknown_host: self.accept_unknown_host,
-            startup_command: self.startup_command.text.trim().to_string(),
-        })
-    }
-}
-
-impl Default for NewConnectionForm {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Action performed when the user confirms a single-line prompt dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PromptAction {
-    NewFolder { parent_id: Option<HostId> },
-    RenameFolder { folder_id: HostId },
-}
-
-/// Lightweight single-line modal prompt (folder creation / rename).
-pub struct PromptDialog {
-    pub title: String,
-    pub placeholder: String,
-    pub edit: TextEdit,
-    pub action: PromptAction,
-    pub error: Option<String>,
-}
 
 pub struct AppState {
     pub main: MainState,
     pub settings: SettingsState,
     pub new_conn: Option<NewConnectionForm>,
     pub prompt: Option<PromptDialog>,
+    pub confirm: Option<ConfirmDialog>,
     pub settings_open: bool,
     pub palette: PaletteState,
     pub menus: Vec<MenuState>,
@@ -1630,6 +63,8 @@ pub struct AppState {
     pub next_tab_id: TabId,
     pub next_transfer_id: u64,
     pub waker_slot: Arc<Mutex<Option<Waker>>>,
+    /// Encoded session snapshot last written to disk (change-detection cache).
+    last_session_sig: String,
 }
 
 impl Default for AppState {
@@ -1663,6 +98,7 @@ impl AppState {
             folders,
             host_filter: String::new(),
             host_filter_edit: TextEdit::new(""),
+            quick_connect_edit: TextEdit::new(""),
             tabs: Vec::new(),
             active_tab: None,
             sftp: SftpState::default(),
@@ -1675,11 +111,12 @@ impl AppState {
             drag_target: None,
         };
         Self::sync_main_appearance_from(&settings, &mut main);
-        Self {
+        let mut state = Self {
             main,
             settings,
             new_conn: None,
             prompt: None,
+            confirm: None,
             settings_open: false,
             palette: PaletteState::default(),
             menus: (0..5).map(|_| MenuState::new()).collect(),
@@ -1695,6 +132,93 @@ impl AppState {
             next_tab_id: 1,
             next_transfer_id: 1,
             waker_slot: Arc::new(Mutex::new(None)),
+            last_session_sig: String::new(),
+        };
+        if state.settings.restore_session {
+            state.restore_session_from_disk();
+        }
+        state.last_session_sig = state.session_snapshot_encoded();
+        state
+    }
+
+    /// Restores tabs saved by the previous run (host tabs reconnect, local tabs respawn).
+    fn restore_session_from_disk(&mut self) {
+        let Some(session) = crate::store::load_session() else {
+            return;
+        };
+        let mut restored_ids: Vec<Option<TabId>> = Vec::with_capacity(session.tabs.len());
+        for saved in &session.tabs {
+            let tab_id = match saved.kind {
+                crate::store::SessionTabKind::Host => saved
+                    .host_id
+                    .and_then(|hid| self.connect_host_inner(hid, true)),
+                crate::store::SessionTabKind::Local => self.open_local_shell_tab().ok(),
+            };
+            if let Some(id) = tab_id
+                && let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == id)
+            {
+                if !saved.title.trim().is_empty() {
+                    tab.title = saved.title.clone();
+                }
+                if saved.split {
+                    tab.pending_split = true;
+                }
+            }
+            restored_ids.push(tab_id);
+        }
+        if let Some(idx) = session.active
+            && let Some(Some(tab_id)) = restored_ids.get(idx)
+        {
+            self.main.active_tab = Some(*tab_id);
+        }
+    }
+
+    /// Encodes the current restorable tabs for session persistence.
+    fn session_snapshot(&self) -> crate::store::SessionData {
+        let mut tabs = Vec::new();
+        let mut active = None;
+        for tab in &self.main.tabs {
+            let entry = if tab.is_local {
+                Some(crate::store::SessionTab {
+                    kind: crate::store::SessionTabKind::Local,
+                    host_id: None,
+                    title: tab.title.clone(),
+                    split: false,
+                })
+            } else {
+                tab.host_id.map(|host_id| crate::store::SessionTab {
+                    kind: crate::store::SessionTabKind::Host,
+                    host_id: Some(host_id),
+                    title: tab.title.clone(),
+                    split: tab.split || tab.pending_split,
+                })
+            };
+            if let Some(entry) = entry {
+                if self.main.active_tab == Some(tab.id) {
+                    active = Some(tabs.len());
+                }
+                tabs.push(entry);
+            }
+        }
+        crate::store::SessionData { tabs, active }
+    }
+
+    fn session_snapshot_encoded(&self) -> String {
+        crate::store::encode_session(&self.session_snapshot())
+    }
+
+    /// Persists the active tab layout immediately (normally also done by `pump`).
+    pub fn save_session_now(&mut self) {
+        if !self.settings.restore_session {
+            return;
+        }
+        let encoded = self.session_snapshot_encoded();
+        if encoded == self.last_session_sig {
+            return;
+        }
+        let data = self.session_snapshot();
+        if crate::store::save_session(&data).is_ok() {
+            self.last_session_sig = encoded;
         }
     }
 
@@ -1722,6 +246,7 @@ impl AppState {
                 keepalive: true,
                 accept_unknown_host: true,
                 startup_command: String::new(),
+                last_used: 0,
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1737,13 +262,14 @@ impl AppState {
                 key_passphrase: String::new(),
                 favorite: true,
                 recent: false,
-                status: HostStatus::Connecting,
+                status: HostStatus::Disconnected,
                 open_tab: None,
                 folder_id: None,
                 jump: None,
                 keepalive: true,
                 accept_unknown_host: true,
                 startup_command: String::new(),
+                last_used: 0,
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1759,13 +285,14 @@ impl AppState {
                 key_passphrase: String::new(),
                 favorite: false,
                 recent: true,
-                status: HostStatus::Connected,
+                status: HostStatus::Disconnected,
                 open_tab: None,
                 folder_id: None,
                 jump: None,
                 keepalive: true,
                 accept_unknown_host: true,
                 startup_command: String::new(),
+                last_used: 0,
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1788,6 +315,7 @@ impl AppState {
                 keepalive: true,
                 accept_unknown_host: true,
                 startup_command: String::new(),
+                last_used: 0,
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1837,6 +365,17 @@ impl AppState {
         hosts: &[HostEntry],
         filter: Option<&str>,
     ) -> Vec<(SidebarTreeNode, usize)> {
+        Self::build_sidebar_tree_sorted(folders, hosts, filter, false)
+    }
+
+    /// Like [`Self::build_sidebar_tree`], optionally ordering hosts by most recent use
+    /// (`HostEntry::last_used`, newest first, stable for equal timestamps).
+    pub fn build_sidebar_tree_sorted(
+        folders: &[FolderEntry],
+        hosts: &[HostEntry],
+        filter: Option<&str>,
+        sort_by_recent: bool,
+    ) -> Vec<(SidebarTreeNode, usize)> {
         let q = filter.map(|s| s.trim().to_lowercase());
         let mut entries: Vec<(SidebarTreeNode, usize)> = Vec::new();
 
@@ -1858,14 +397,25 @@ impl AppState {
             let expanded = folder.expanded || q.is_some();
             if expanded {
                 Self::append_folder_children(
-                    folder.id, folders, hosts, 1, &q, &mut entries,
+                    folder.id,
+                    folders,
+                    hosts,
+                    1,
+                    &q,
+                    sort_by_recent,
+                    &mut entries,
                 );
             }
         }
-        for host in Self::hosts_in_folder(hosts, None) {
-            if q.as_ref().is_none_or(|_| host_matches(host)) {
-                entries.push((SidebarTreeNode::Host(host.id), 0));
-            }
+        let mut root_hosts: Vec<&HostEntry> = Self::hosts_in_folder(hosts, None)
+            .into_iter()
+            .filter(|h| q.as_ref().is_none_or(|_| host_matches(h)))
+            .collect();
+        if sort_by_recent {
+            root_hosts.sort_by_key(|h| std::cmp::Reverse(h.last_used));
+        }
+        for host in root_hosts {
+            entries.push((SidebarTreeNode::Host(host.id), 0));
         }
 
         entries
@@ -1900,6 +450,7 @@ impl AppState {
         hosts: &[HostEntry],
         depth: usize,
         q: &Option<String>,
+        sort_by_recent: bool,
         entries: &mut Vec<(SidebarTreeNode, usize)>,
     ) {
         for sub in Self::sub_folders(folders, Some(folder_id)) {
@@ -1911,18 +462,31 @@ impl AppState {
             let expanded = sub.expanded || q.is_some();
             if expanded {
                 Self::append_folder_children(
-                    sub.id, folders, hosts, depth + 1, q, entries,
+                    sub.id,
+                    folders,
+                    hosts,
+                    depth + 1,
+                    q,
+                    sort_by_recent,
+                    entries,
                 );
             }
         }
-        for host in Self::hosts_in_folder(hosts, Some(folder_id)) {
-            if q.as_ref().is_none_or(|q| {
-                host.name.to_lowercase().contains(q)
-                    || host.host.to_lowercase().contains(q)
-                    || host.username.to_lowercase().contains(q)
-            }) {
-                entries.push((SidebarTreeNode::Host(host.id), depth));
-            }
+        let mut children: Vec<&HostEntry> = Self::hosts_in_folder(hosts, Some(folder_id))
+            .into_iter()
+            .filter(|host| {
+                q.as_ref().is_none_or(|q| {
+                    host.name.to_lowercase().contains(q)
+                        || host.host.to_lowercase().contains(q)
+                        || host.username.to_lowercase().contains(q)
+                })
+            })
+            .collect();
+        if sort_by_recent {
+            children.sort_by_key(|h| std::cmp::Reverse(h.last_used));
+        }
+        for host in children {
+            entries.push((SidebarTreeNode::Host(host.id), depth));
         }
     }
 
@@ -1966,6 +530,133 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Opens an ad-hoc SSH tab from `[user@]host[:port]` without saving a host entry.
+    pub fn quick_connect(&mut self, spec: &str) -> Result<TabId, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err("请输入 user@host[:port]".into());
+        }
+        let default_user = local_username();
+        let parsed = parse_jump_spec(spec, &default_user, "")
+            .ok_or_else(|| "格式应为 [user@]host[:port]（端口 1–65535）".to_string())?;
+        let (cols, lines) = self.term_viewport_cells;
+        let target = SshTarget {
+            host: parsed.host.clone(),
+            port: parsed.port,
+            username: parsed.username.clone(),
+            auth: SshAuth::Password(String::new()),
+            cols: cols as u32,
+            rows: lines as u32,
+            keepalive_secs: self.settings.keepalive.then_some(30),
+            interactive: true,
+            jump: None,
+            host_key_policy: if self.settings.strict_host_key {
+                HostKeyPolicy::Strict
+            } else {
+                HostKeyPolicy::Accept
+            },
+            proxy: None,
+            port_forwards: Vec::new(),
+            startup_command: None,
+        };
+        let username_host = format!("{}@{}", parsed.username, parsed.host);
+        let title = username_host.clone();
+        let label = format!("{}@{}:{}", parsed.username, parsed.host, parsed.port);
+        let id = self.push_ssh_tab(target.clone(), title, label, username_host, Some(target), None);
+        self.terminal_focused = true;
+        Ok(id)
+    }
+
+    /// Starts a fresh SSH session for an existing tab, keeping its title and tab id.
+    /// Returns `false` if the tab has no SSH target to reconnect to.
+    pub fn reconnect_tab(&mut self, tab_id: TabId) -> bool {
+        let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let cols = tab.cols.max(20);
+        let lines = tab.lines.max(5);
+        let host_target = tab
+            .host_id
+            .and_then(|hid| self.main.hosts.iter().find(|h| h.id == hid))
+            .map(|h| h.to_target(cols, lines));
+        let target = match host_target.or_else(|| {
+            tab.source_target.clone().map(|mut t| {
+                t.cols = cols as u32;
+                t.rows = lines as u32;
+                t
+            })
+        }) {
+            Some(t) => t,
+            None => return false,
+        };
+        let host_id = tab.host_id;
+        let was_split = tab.split || tab.pending_split;
+        if let Some(hid) = host_id {
+            if let Some(h) = self.main.hosts.iter_mut().find(|h| h.id == hid) {
+                h.status = HostStatus::Connecting;
+                h.open_tab = Some(tab_id);
+                h.last_used = now_unix();
+            }
+            self.persist_workspace_quiet();
+        }
+        let palette = self.resolve_palette();
+        let mut term = TermHandle::ssh(
+            target.clone(),
+            palette.text,
+            palette.bg,
+            &self.settings.font_family,
+            self.settings.scrollback_lines,
+            &self.waker_slot,
+        );
+        apply_term_style(&mut term, &self.settings, &palette);
+        if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.term = term;
+            tab.conn = ConnectionStatus::Connecting;
+            tab.term_right = None;
+            tab.conn_right = None;
+            tab.split = false;
+            tab.focus_right = false;
+            tab.pending_split = was_split;
+            tab.source_target = Some(target);
+            tab.sftp = TabSftpState::default();
+            tab.zmodem = ZmodemState::Idle;
+            tab.zmodem_detail.clear();
+            tab.zmodem_speed.clear();
+            tab.zmodem_notice = None;
+            tab.zm_cfg_sent = None;
+            tab.sel_all = false;
+            tab.search_query = None;
+            tab.search_matches.clear();
+            tab.search_current = 0;
+        }
+        self.main.active_tab = Some(tab_id);
+        self.terminal_focused = true;
+        true
+    }
+
+    /// Opens the rename prompt for a tab title.
+    pub fn open_rename_tab(&mut self, tab_id: TabId) {
+        if self.settings_open
+            || self.new_conn.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let current = tab.title.clone();
+        self.palette.close();
+        self.prompt = Some(PromptDialog {
+            title: "重命名标签页".to_string(),
+            placeholder: "标签页名称".to_string(),
+            edit: TextEdit::new(current),
+            action: PromptAction::RenameTab { tab_id },
+            error: None,
+        });
     }
 
     pub fn active_tab(&self) -> Option<&TabState> {
@@ -2016,7 +707,11 @@ impl AppState {
     }
 
     pub fn open_new_connection(&mut self) {
-        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
+        if self.settings_open
+            || self.new_conn.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
             return;
         }
         self.palette.close();
@@ -2028,7 +723,7 @@ impl AppState {
 
     /// Opens the connection editor pre-filled with an existing host.
     pub fn open_edit_connection(&mut self, host_id: HostId) {
-        if self.settings_open || self.prompt.is_some() {
+        if self.settings_open || self.prompt.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(host) = self.main.hosts.iter().find(|h| h.id == host_id) else {
@@ -2039,16 +734,21 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self) {
-        if self.new_conn.is_some() || self.settings_open || self.prompt.is_some() {
+        if self.new_conn.is_some()
+            || self.settings_open
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
             return;
         }
         self.palette.close();
         self.settings_open = true;
-        // Initialize terminal edit fields with current values
+        // Initialize edit fields with current values
         self.settings.font_size_edit = TextEdit::new(format!("{:.1}", self.settings.font_size));
         self.settings.scrollback_edit = TextEdit::new(self.settings.scrollback_lines.to_string());
         self.settings.font_family_edit = TextEdit::new(self.settings.font_family.clone());
         self.settings.encoding_edit = TextEdit::new(self.settings.encoding.clone());
+        self.settings.ssh_config_path_edit = TextEdit::new(self.settings.ssh_config_path.clone());
     }
 
     pub fn close_active_tab(&mut self) {
@@ -2063,6 +763,18 @@ impl AppState {
         };
         let tab = self.main.tabs.remove(pos);
         tab.term.disconnect();
+        for item in &mut self.main.transfers {
+            if item.tab_id == id
+                && matches!(
+                    item.status,
+                    TransferStatus::Running | TransferStatus::Queued
+                )
+            {
+                item.status = TransferStatus::Failed("标签页已关闭".into());
+                item.speed.clear();
+                item.eta = "失败".into();
+            }
+        }
         for host in &mut self.main.hosts {
             if host.open_tab == Some(id) {
                 host.open_tab = None;
@@ -2120,7 +832,11 @@ impl AppState {
 
     /// Opens the folder-name prompt to create a folder (at root or under `parent_id`).
     pub fn open_new_folder(&mut self, parent_id: Option<HostId>) {
-        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
+        if self.settings_open
+            || self.new_conn.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
             return;
         }
         if let Some(pid) = parent_id
@@ -2144,7 +860,11 @@ impl AppState {
 
     /// Opens the rename prompt for an existing folder.
     pub fn open_rename_folder(&mut self, folder_id: HostId) {
-        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
+        if self.settings_open
+            || self.new_conn.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
             return;
         }
         let Some(folder) = self.main.folders.iter().find(|f| f.id == folder_id) else {
@@ -2176,7 +896,8 @@ impl AppState {
             self.prompt = Some(prompt);
             return false;
         }
-        match prompt.action {
+        let mut persist_workspace = false;
+        match prompt.action.clone() {
             PromptAction::NewFolder { parent_id } => {
                 if let Some(pid) = parent_id
                     && !self.main.folders.iter().any(|f| f.id == pid)
@@ -2198,14 +919,39 @@ impl AppState {
                 {
                     parent.expanded = true;
                 }
+                persist_workspace = true;
             }
             PromptAction::RenameFolder { folder_id } => {
                 if let Some(f) = self.main.folders.iter_mut().find(|f| f.id == folder_id) {
                     f.name = name;
                 }
+                persist_workspace = true;
+            }
+            PromptAction::RenameTab { tab_id } => {
+                if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = name;
+                }
+            }
+            PromptAction::NewSftpDir { tab_id } => {
+                if !valid_sftp_name(&name) {
+                    prompt.error = Some("名称不能包含 / 或为 . / ..".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                }
+                self.sftp_mkdir_in(tab_id, &name);
+            }
+            PromptAction::RenameSftpEntry { tab_id, from } => {
+                if !valid_sftp_name(&name) {
+                    prompt.error = Some("名称不能包含 / 或为 . / ..".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                }
+                self.sftp_rename_in(tab_id, &from, &name);
             }
         }
-        self.persist_workspace_quiet();
+        if persist_workspace {
+            self.persist_workspace_quiet();
+        }
         true
     }
 
@@ -2362,9 +1108,11 @@ impl AppState {
     }
 
     pub fn connect_host(&mut self, host_id: HostId) {
-        let Some(host_idx) = self.main.hosts.iter().position(|h| h.id == host_id) else {
-            return;
-        };
+        let _ = self.connect_host_inner(host_id, false);
+    }
+
+    fn connect_host_inner(&mut self, host_id: HostId, restoring: bool) -> Option<TabId> {
+        let host_idx = self.main.hosts.iter().position(|h| h.id == host_id)?;
         self.main.selected_host = Some(host_id);
         let (cols, lines) = self.term_viewport_cells;
         let target = self.main.hosts[host_idx].to_target(cols, lines);
@@ -2374,9 +1122,23 @@ impl AppState {
             "{}@{}",
             self.main.hosts[host_idx].username, self.main.hosts[host_idx].host
         );
-        let id = self.push_ssh_tab(target.clone(), title, label, username_host, Some(target));
+        if !restoring {
+            self.main.hosts[host_idx].last_used = now_unix();
+        }
+        let id = self.push_ssh_tab(
+            target.clone(),
+            title,
+            label,
+            username_host,
+            Some(target),
+            Some(host_id),
+        );
         self.main.hosts[host_idx].open_tab = Some(id);
         self.main.hosts[host_idx].status = HostStatus::Connecting;
+        if !restoring {
+            self.persist_workspace_quiet();
+        }
+        Some(id)
     }
 
     fn push_ssh_tab(
@@ -2386,6 +1148,7 @@ impl AppState {
         target_label: String,
         username_host: String,
         source_target: Option<SshTarget>,
+        host_id: Option<HostId>,
     ) -> TabId {
         let palette = self.resolve_palette();
         let cols = target.cols as u16;
@@ -2422,6 +1185,9 @@ impl AppState {
             target_label,
             username_host,
             source_target,
+            host_id,
+            is_local: false,
+            pending_split: false,
             sel_all: false,
             search_query: None,
             search_matches: Vec::new(),
@@ -2477,6 +1243,9 @@ impl AppState {
             target_label: target_label.to_string(),
             username_host,
             source_target: None,
+            host_id: None,
+            is_local: false,
+            pending_split: false,
             sel_all: false,
             search_query: None,
             search_matches: Vec::new(),
@@ -2524,6 +1293,9 @@ impl AppState {
             target_label: "本地终端".to_string(),
             username_host,
             source_target: None,
+            host_id: None,
+            is_local: true,
+            pending_split: false,
             sel_all: false,
             search_query: None,
             search_matches: Vec::new(),
@@ -2546,7 +1318,14 @@ impl AppState {
             let mut target = base_target.clone();
             target.cols = cols as u32;
             target.rows = lines as u32;
-            let new_id = self.push_ssh_tab(target.clone(), title, label, user_host, Some(target));
+            let new_id = self.push_ssh_tab(
+                target.clone(),
+                title,
+                label,
+                user_host,
+                Some(target),
+                self.main.tabs[idx].host_id,
+            );
             Some(new_id)
         } else {
             Some(self.open_offline_tab(&title, &label, b""))
@@ -2602,6 +1381,9 @@ impl AppState {
                 target_label: label,
                 username_host: user_host,
                 source_target: self.main.tabs[idx].source_target.clone(),
+                host_id: self.main.tabs[idx].host_id,
+                is_local: false,
+                pending_split: false,
                 sel_all: false,
                 search_query: None,
                 search_matches: Vec::new(),
@@ -2633,15 +1415,20 @@ impl AppState {
     /// channel cloned from the left pane's session. Falls back to no-op if the session
     /// cannot be cloned (e.g. not yet connected or offline tab).
     pub fn split_active_tab(&mut self) {
-        let Some(tab_idx) = self.main.active_tab.and_then(|id| {
-            self.main.tabs.iter().position(|t| t.id == id)
-        }) else {
+        if let Some(id) = self.main.active_tab {
+            self.split_tab(id);
+        }
+    }
+
+    fn split_tab(&mut self, tab_id: TabId) {
+        let Some(tab_idx) = self.main.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
         let (cols, lines) = self.term_viewport_cells;
         if self.main.tabs[tab_idx].split {
             // Already split; toggle off and restore the left pane to the full viewport.
             self.main.tabs[tab_idx].split = false;
+            self.main.tabs[tab_idx].pending_split = false;
             self.main.tabs[tab_idx].focus_right = false;
             self.main.tabs[tab_idx].term_right = None;
             self.main.tabs[tab_idx].conn_right = None;
@@ -2673,7 +1460,27 @@ impl AppState {
             self.main.tabs[tab_idx].term_right = Some(right_term);
             self.main.tabs[tab_idx].conn_right = Some(ConnectionStatus::Connecting);
             self.main.tabs[tab_idx].split = true;
+            self.main.tabs[tab_idx].pending_split = false;
             self.main.tabs[tab_idx].focus_right = false;
+        }
+    }
+
+    /// Completes splits requested by session restore once their connection is up.
+    fn sync_pending_splits(&mut self) {
+        let ids: Vec<TabId> = self
+            .main
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.pending_split
+                    && !t.split
+                    && t.conn == ConnectionStatus::Connected
+                    && t.term.session.is_some()
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.split_tab(id);
         }
     }
 
@@ -2776,6 +1583,7 @@ impl AppState {
         right: bool,
         row: u16,
         col: u16,
+        clicks: u32,
     ) {
         let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
@@ -2792,8 +1600,99 @@ impl AppState {
             Some(&mut tab.term)
         };
         if let Some(term) = term {
-            term.begin_pointer_selection(row, col);
+            term.begin_pointer_selection(row, col, clicks);
         }
+    }
+
+    pub fn pane_size(&self, tab_id: TabId, right: bool) -> Option<(u16, u16)> {
+        let tab = self.main.tabs.iter().find(|t| t.id == tab_id)?;
+        let term = if right {
+            tab.term_right.as_ref()?
+        } else {
+            &tab.term
+        };
+        Some(term.pane_size())
+    }
+
+    pub fn pane_scroll_info(&self, tab_id: TabId, right: bool) -> Option<(usize, usize, u16)> {
+        let tab = self.main.tabs.iter().find(|t| t.id == tab_id)?;
+        let term = if right {
+            tab.term_right.as_ref()?
+        } else {
+            &tab.term
+        };
+        Some(term.scroll_info())
+    }
+
+    /// Sets a pane's scroll position from a bottom-relative ratio (0 = bottom, 1 = top).
+    pub fn scroll_pane_ratio(&mut self, tab_id: TabId, right: bool, ratio_bottom: f32) -> bool {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        let Some(term) = term else {
+            return false;
+        };
+        let (_, history, _) = term.scroll_info();
+        let target = (ratio_bottom.clamp(0.0, 1.0) * history as f32).round() as usize;
+        term.set_scroll_offset(target)
+    }
+
+    pub fn pane_mouse_mode(&self, tab_id: TabId, right: bool) -> MouseMode {
+        let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id) else {
+            return MouseMode::default();
+        };
+        let term = if right {
+            tab.term_right.as_ref()
+        } else {
+            Some(&tab.term)
+        };
+        term.map(|t| t.mouse_mode()).unwrap_or_default()
+    }
+
+    pub fn pane_hyperlink_at(
+        &self,
+        tab_id: TabId,
+        right: bool,
+        row: u16,
+        col: u16,
+    ) -> Option<String> {
+        let tab = self.main.tabs.iter().find(|t| t.id == tab_id)?;
+        let term = if right {
+            tab.term_right.as_ref()?
+        } else {
+            &tab.term
+        };
+        term.hyperlink_at(row, col)
+    }
+
+    pub fn send_pane_mouse_report(
+        &mut self,
+        tab_id: TabId,
+        right: bool,
+        button: u8,
+        col: u16,
+        row: u16,
+        release: bool,
+    ) -> bool {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        let Some(term) = term else {
+            return false;
+        };
+        let sgr = term.mouse_mode().sgr;
+        term.send_mouse_report(button, col, row, release, sgr);
+        true
     }
 
     pub fn update_terminal_selection(
@@ -2961,12 +1860,14 @@ impl AppState {
                 let recent = existing.recent;
                 let status = existing.status;
                 let open_tab = existing.open_tab;
+                let last_used = existing.last_used;
                 *existing = HostEntry {
                     folder_id,
                     favorite,
                     recent,
                     status,
                     open_tab,
+                    last_used,
                     ..host
                 };
             } else {
@@ -3029,9 +1930,11 @@ impl AppState {
         added
     }
 
-    /// Imports hosts from the user's `~/.ssh/config`.
+    /// Imports hosts from the configured OpenSSH config (`~/.ssh/config` by default).
     pub fn import_ssh_config(&mut self) -> Result<usize, String> {
-        let path = crate::ssh_config::default_config_path()
+        let path = self
+            .settings
+            .resolved_ssh_config_path()
             .ok_or_else(|| "无法确定用户主目录".to_string())?;
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
@@ -3039,6 +1942,18 @@ impl AppState {
             return Err(format!("{} 中没有可导入的 Host 配置", path.display()));
         }
         Ok(self.import_ssh_config_text(&text))
+    }
+
+    /// Exports the workspace (hosts + folders) to JSON in the config directory. Secrets
+    /// are included only when `settings.export_include_secrets` is enabled.
+    pub fn export_workspace_file(&self) -> Result<std::path::PathBuf, String> {
+        let data = crate::store::WorkspaceData {
+            hosts: self.main.hosts.clone(),
+            folders: self.main.folders.clone(),
+            next_host_id: self.next_host_id,
+            next_folder_id: self.main.next_folder_id,
+        };
+        crate::store::export_workspace_json(&data, self.settings.export_include_secrets)
     }
 
     pub fn test_new_connection(&mut self) {
@@ -3119,12 +2034,18 @@ impl AppState {
     }
 
     pub fn sftp_activate_entry(&mut self, index: usize) {
+        self.sftp_click_entry(index, false);
+    }
+
+    /// Handles a click on a file row: plain click opens directories or selects one file;
+    /// `multi` (Ctrl/Cmd-click) toggles the row in the multi-selection.
+    pub fn sftp_click_entry(&mut self, index: usize, multi: bool) {
         let target = {
             let Some(tab) = self.active_tab() else { return };
             let Some(entry) = tab.sftp.files.get(index) else {
                 return;
             };
-            if entry.kind == FileKind::Dir {
+            if entry.kind == FileKind::Dir && !multi {
                 Some(posix_join(&tab.sftp.cwd, &entry.name))
             } else {
                 None
@@ -3134,7 +2055,15 @@ impl AppState {
             Some(path) => self.sftp_go_to(path),
             None => {
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.sftp.selected = Some(index);
+                    if multi {
+                        if let Some(pos) = tab.sftp.selected.iter().position(|i| *i == index) {
+                            tab.sftp.selected.remove(pos);
+                        } else {
+                            tab.sftp.selected.push(index);
+                        }
+                    } else {
+                        tab.sftp.selected = vec![index];
+                    }
                 }
             }
         }
@@ -3142,8 +2071,20 @@ impl AppState {
 
     pub fn sftp_select(&mut self, index: usize) {
         if let Some(tab) = self.active_tab_mut() {
-            tab.sftp.selected = Some(index);
+            tab.sftp.selected = vec![index];
         }
+    }
+
+    fn sftp_selected_entries(&self) -> Vec<(String, bool)> {
+        let Some(tab) = self.active_tab() else {
+            return Vec::new();
+        };
+        tab.sftp
+            .selected
+            .iter()
+            .filter_map(|idx| tab.sftp.files.get(*idx))
+            .map(|e| (e.name.clone(), e.kind == FileKind::Dir))
+            .collect()
     }
 
     pub fn sftp_upload_from_edit(&mut self) {
@@ -3158,90 +2099,454 @@ impl AppState {
     }
 
     pub fn sftp_upload_local(&mut self, local: std::path::PathBuf) {
-        if let Some(tab) = self.active_tab_mut()
-            && tab.zmodem.is_busy()
-        {
-            tab.sftp.error =
-                Some("ZMODEM 传输进行中，同一标签页不允许同时发起 SFTP 传输（互斥保护）".into());
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        if self.sftp_tab_zmodem_busy(tab_id) {
+            self.set_sftp_error(
+                tab_id,
+                "ZMODEM 传输进行中，同一标签页不允许同时发起 SFTP 传输（互斥保护）",
+            );
             return;
         }
         let Some(name) = local.file_name().map(|s| s.to_string_lossy().to_string()) else {
             return;
         };
-        let ctx: Option<(u64, tokio::sync::mpsc::UnboundedSender<SftpCommand>, String)> =
-            self.active_tab_mut().and_then(|tab| {
-                tab.sftp.error = None;
-                let tx = tab.term.session.as_ref().map(|s| s.sftp_tx.clone())?;
-                Some((tab.id, tx, tab.sftp.cwd.clone()))
+        let Some((cwd, files, session_ready)) = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| {
+                (
+                    t.sftp.cwd.clone(),
+                    t.sftp.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+                    t.term.session.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+        if !session_ready {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        }
+        if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.sftp.error = None;
+        }
+        let remote = posix_join(&cwd, &name);
+        let exists = files.iter().any(|f| f == &name);
+        if exists {
+            match self.settings.overwrite_policy {
+                OverwritePolicy::Overwrite => {
+                    self.enqueue_transfer(tab_id, name, true, local, remote);
+                }
+                OverwritePolicy::Skip => {
+                    self.set_sftp_error(tab_id, &format!("{name} 已存在，已按覆盖策略跳过"));
+                }
+                OverwritePolicy::Ask => {
+                    self.confirm = Some(ConfirmDialog {
+                        title: "覆盖远程文件".to_string(),
+                        message: format!("远程目录中已存在 {name}，是否覆盖？"),
+                        confirm_label: "覆盖".to_string(),
+                        action: ConfirmAction::OverwriteUpload {
+                            tab_id,
+                            local,
+                            name,
+                            remote,
+                        },
+                    });
+                }
+            }
+            return;
+        }
+        self.enqueue_transfer(tab_id, name, true, local, remote);
+    }
+
+    pub fn sftp_download_selected(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        let items: Vec<(String, std::path::PathBuf)> = {
+            let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id) else {
+                return;
+            };
+            tab.sftp
+                .selected
+                .iter()
+                .filter_map(|idx| tab.sftp.files.get(*idx))
+                .filter(|f| f.kind == FileKind::File)
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        std::path::PathBuf::from(&self.main.sftp.download_dir).join(&f.name),
+                    )
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            self.set_sftp_error(tab_id, "请先在文件列表中选择一个要下载的文件");
+            return;
+        }
+        self.request_downloads(tab_id, items);
+    }
+
+    pub fn sftp_download_named(&mut self, name: &str, local: std::path::PathBuf) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        self.request_downloads(tab_id, vec![(name.to_string(), local)]);
+    }
+
+    /// Applies the overwrite policy to download destinations and enqueues or confirms.
+    fn request_downloads(&mut self, tab_id: TabId, items: Vec<(String, std::path::PathBuf)>) {
+        if self.sftp_tab_zmodem_busy(tab_id) {
+            self.set_sftp_error(
+                tab_id,
+                "ZMODEM 传输进行中，同一标签页不允许同时发起 SFTP 传输（互斥保护）",
+            );
+            return;
+        }
+        if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.sftp.error = None;
+        }
+        let policy = self.settings.overwrite_policy;
+        let mut enqueue_now = Vec::new();
+        let mut collisions = Vec::new();
+        let mut skipped = 0usize;
+        for (name, local) in items {
+            if local.exists() {
+                match policy {
+                    OverwritePolicy::Overwrite => enqueue_now.push((name, local)),
+                    OverwritePolicy::Skip => skipped += 1,
+                    OverwritePolicy::Ask => collisions.push((name, local)),
+                }
+            } else {
+                enqueue_now.push((name, local));
+            }
+        }
+        for (name, local) in enqueue_now {
+            self.enqueue_download_raw(tab_id, name, local);
+        }
+        if skipped > 0 {
+            self.set_sftp_error(tab_id, &format!("已跳过 {skipped} 个已存在的本地文件"));
+        }
+        if !collisions.is_empty() {
+            let names: Vec<String> = collisions.iter().map(|(n, _)| n.clone()).collect();
+            self.confirm = Some(ConfirmDialog {
+                title: "覆盖本地文件".to_string(),
+                message: format!(
+                    "以下本地文件已存在：\n{}\n\n是否覆盖？",
+                    names.join("、")
+                ),
+                confirm_label: "覆盖".to_string(),
+                action: ConfirmAction::OverwriteDownloads {
+                    tab_id,
+                    items: collisions,
+                },
             });
-        let Some((tab_id, tx, cwd)) = ctx else { return };
+        }
+    }
+
+    fn enqueue_download_raw(&mut self, tab_id: TabId, name: String, local: std::path::PathBuf) {
+        let Some(cwd) = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.sftp.cwd.clone())
+        else {
+            return;
+        };
+        let remote = posix_join(&cwd, &name);
+        self.enqueue_transfer(tab_id, name, false, local, remote);
+    }
+
+    fn enqueue_transfer(
+        &mut self,
+        tab_id: TabId,
+        name: String,
+        is_upload: bool,
+        local: std::path::PathBuf,
+        remote: String,
+    ) {
+        let has_session = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.term.session.is_some());
+        if !has_session {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        }
         let id = self.next_transfer_id;
         self.next_transfer_id += 1;
-        let _ = tx.send(SftpCommand::Upload {
-            id,
-            local,
-            remote: posix_join(&cwd, &name),
-        });
         self.main.transfers.push(TransferState {
             id,
             tab_id,
             name,
-            is_upload: true,
+            is_upload,
+            local,
+            remote,
             progress: 0.0,
-            speed: "0 B/s".into(),
-            eta: "计算中…".into(),
-            status: TransferStatus::Running,
+            speed: String::new(),
+            eta: "排队中".into(),
+            status: TransferStatus::Queued,
         });
+        self.dispatch_sftp_transfers(tab_id);
     }
 
-    pub fn sftp_download_selected(&mut self) {
-        let selected_name = self.active_tab().and_then(|tab| {
-            let idx = tab.sftp.selected?;
-            let entry = tab.sftp.files.get(idx)?;
-            (entry.kind == FileKind::File).then(|| entry.name.clone())
-        });
-        let Some(name) = selected_name else {
-            if let Some(t) = self.active_tab_mut() {
-                t.sftp.error = Some("请先在文件列表中选择一个要下载的文件".into());
-            }
-            return;
-        };
-        let local = std::path::PathBuf::from(&self.main.sftp.download_dir).join(&name);
-        self.sftp_download_named(&name, local);
-    }
-
-    pub fn sftp_download_named(&mut self, name: &str, local: std::path::PathBuf) {
-        if let Some(tab) = self.active_tab_mut()
-            && tab.zmodem.is_busy()
+    /// Starts queued transfers for a tab up to the configured concurrency limit.
+    fn dispatch_sftp_transfers(&mut self, tab_id: TabId) {
+        let limit = self.settings.sftp_concurrency.clamp(1, 16) as usize;
+        let tx = match self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.term.session.as_ref())
         {
-            tab.sftp.error =
-                Some("ZMODEM 传输进行中，同一标签页不允许同时发起 SFTP 传输（互斥保护）".into());
+            Some(session) => session.sftp_tx.clone(),
+            None => {
+                for item in self
+                    .main
+                    .transfers
+                    .iter_mut()
+                    .filter(|t| t.tab_id == tab_id && t.status == TransferStatus::Queued)
+                {
+                    item.status = TransferStatus::Failed("会话已断开".into());
+                    item.eta = "失败".into();
+                }
+                return;
+            }
+        };
+        let running = self
+            .main
+            .transfers
+            .iter()
+            .filter(|t| t.tab_id == tab_id && t.status == TransferStatus::Running)
+            .count();
+        let mut slots = limit.saturating_sub(running);
+        if slots == 0 {
             return;
         }
-        let ctx: Option<(u64, tokio::sync::mpsc::UnboundedSender<SftpCommand>, String)> =
-            self.active_tab_mut().and_then(|tab| {
-                tab.sftp.error = None;
-                let tx = tab.term.session.as_ref().map(|s| s.sftp_tx.clone())?;
-                Some((tab.id, tx, tab.sftp.cwd.clone()))
+        let queued: Vec<u64> = self
+            .main
+            .transfers
+            .iter()
+            .filter(|t| t.tab_id == tab_id && t.status == TransferStatus::Queued)
+            .map(|t| t.id)
+            .collect();
+        for id in queued {
+            if slots == 0 {
+                break;
+            }
+            let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) else {
+                continue;
+            };
+            let cmd = if item.is_upload {
+                SftpCommand::Upload {
+                    id,
+                    local: item.local.clone(),
+                    remote: item.remote.clone(),
+                }
+            } else {
+                SftpCommand::Download {
+                    id,
+                    remote: item.remote.clone(),
+                    local: item.local.clone(),
+                }
+            };
+            match tx.send(cmd) {
+                Ok(()) => {
+                    item.status = TransferStatus::Running;
+                    item.eta = "计算中…".into();
+                    item.speed = "0 B/s".into();
+                    slots -= 1;
+                }
+                Err(_) => {
+                    item.status = TransferStatus::Failed("SFTP 通道已关闭".into());
+                    item.eta = "失败".into();
+                }
+            }
+        }
+    }
+
+    fn sftp_tab_zmodem_busy(&self, tab_id: TabId) -> bool {
+        self.main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.zmodem.is_busy())
+    }
+
+    fn set_sftp_error(&mut self, tab_id: TabId, msg: &str) {
+        if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.sftp.error = Some(msg.to_string());
+        }
+    }
+
+    /// Opens the prompt to create a remote directory in the active tab.
+    pub fn sftp_request_mkdir(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        if !self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.sftp.ready)
+        {
+            return;
+        }
+        self.prompt = Some(PromptDialog {
+            title: "新建远程文件夹".to_string(),
+            placeholder: "文件夹名称".to_string(),
+            edit: TextEdit::new(""),
+            action: PromptAction::NewSftpDir { tab_id },
+            error: None,
+        });
+    }
+
+    pub fn sftp_mkdir_in(&mut self, tab_id: TabId, name: &str) {
+        let ctx = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let session = t.term.session.as_ref()?;
+                Some((session.sftp_tx.clone(), posix_join(&t.sftp.cwd, name)))
             });
-        let Some((tab_id, tx, cwd)) = ctx else { return };
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        let _ = tx.send(SftpCommand::Download {
-            id,
-            remote: posix_join(&cwd, name),
-            local,
+        let Some((tx, path)) = ctx else {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        };
+        let _ = tx.send(SftpCommand::Mkdir { path });
+    }
+
+    /// Opens the rename prompt for the single selected remote entry.
+    pub fn sftp_request_rename(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        let selected = self.sftp_selected_entries();
+        if selected.len() != 1 {
+            self.set_sftp_error(tab_id, "请选择一个要重命名的项目");
+            return;
+        }
+        let (from, _) = selected[0].clone();
+        self.prompt = Some(PromptDialog {
+            title: "重命名远程项目".to_string(),
+            placeholder: "新名称".to_string(),
+            edit: TextEdit::new(from.clone()),
+            action: PromptAction::RenameSftpEntry { tab_id, from },
+            error: None,
         });
-        self.main.transfers.push(TransferState {
-            id,
-            tab_id,
-            name: name.to_string(),
-            is_upload: false,
-            progress: 0.0,
-            speed: "0 B/s".into(),
-            eta: "计算中…".into(),
-            status: TransferStatus::Running,
+    }
+
+    pub fn sftp_rename_in(&mut self, tab_id: TabId, from: &str, to: &str) {
+        let ctx = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let session = t.term.session.as_ref()?;
+                Some((
+                    session.sftp_tx.clone(),
+                    posix_join(&t.sftp.cwd, from),
+                    posix_join(&t.sftp.cwd, to),
+                ))
+            });
+        let Some((tx, from_path, to_path)) = ctx else {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        };
+        if from_path == to_path {
+            return;
+        }
+        let _ = tx.send(SftpCommand::Rename {
+            from: from_path,
+            to: to_path,
         });
+    }
+
+    /// Opens a confirmation dialog to delete the selected remote entries.
+    pub fn sftp_delete_selected(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        let items = self.sftp_selected_entries();
+        if items.is_empty() {
+            self.set_sftp_error(tab_id, "请先选择要删除的文件或目录");
+            return;
+        }
+        let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
+        self.confirm = Some(ConfirmDialog {
+            title: "删除远程文件".to_string(),
+            message: format!("确定要删除以下项目吗？\n{}", names.join("、")),
+            confirm_label: "删除".to_string(),
+            action: ConfirmAction::DeleteSftp { tab_id, items },
+        });
+    }
+
+    fn sftp_remove_items(&mut self, tab_id: TabId, items: &[(String, bool)]) {
+        let ctx = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let session = t.term.session.as_ref()?;
+                Some((session.sftp_tx.clone(), t.sftp.cwd.clone()))
+            });
+        let Some((tx, cwd)) = ctx else {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        };
+        for (name, is_dir) in items {
+            let _ = tx.send(SftpCommand::Remove {
+                path: posix_join(&cwd, name),
+                is_dir: *is_dir,
+            });
+        }
+    }
+
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = None;
+    }
+
+    /// Applies the active confirmation dialog. Returns `false` when no dialog is open.
+    pub fn accept_confirm(&mut self) -> bool {
+        let Some(dialog) = self.confirm.take() else {
+            return false;
+        };
+        match dialog.action {
+            ConfirmAction::DeleteSftp { tab_id, items } => {
+                self.sftp_remove_items(tab_id, &items);
+            }
+            ConfirmAction::OverwriteDownloads { tab_id, items } => {
+                for (name, local) in items {
+                    self.enqueue_download_raw(tab_id, name, local);
+                }
+            }
+            ConfirmAction::OverwriteUpload {
+                tab_id,
+                local,
+                name,
+                remote,
+            } => {
+                if self.sftp_tab_zmodem_busy(tab_id) {
+                    self.set_sftp_error(tab_id, "ZMODEM 传输进行中，无法开始 SFTP 上传");
+                } else {
+                    self.enqueue_transfer(tab_id, name, true, local, remote);
+                }
+            }
+        }
+        true
     }
 
     pub fn cancel_transfer(&mut self, id: u64) {
@@ -3252,22 +2557,35 @@ impl AppState {
             .find(|t| t.id == id)
             .map(|t| (t.tab_id, t.status.clone()));
         let Some((tab_id, status)) = info else { return };
-        if status == TransferStatus::Running {
-            if let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id)
-                && let Some(session) = &tab.term.session
-            {
-                session.sftp_cancel(id);
+        match status {
+            TransferStatus::Running => {
+                if let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id)
+                    && let Some(session) = &tab.term.session
+                {
+                    session.sftp_cancel(id);
+                }
             }
-        } else {
-            self.main.transfers.retain(|t| t.id != id);
+            TransferStatus::Queued => {
+                if let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) {
+                    item.status = TransferStatus::Cancelled;
+                    item.eta = "已取消".into();
+                    item.speed.clear();
+                }
+            }
+            _ => {
+                self.main.transfers.retain(|t| t.id != id);
+            }
         }
     }
 
     pub fn sftp_running_on_tab(&self, tab_id: TabId) -> bool {
-        self.main
-            .transfers
-            .iter()
-            .any(|t| t.tab_id == tab_id && t.status == TransferStatus::Running)
+        self.main.transfers.iter().any(|t| {
+            t.tab_id == tab_id
+                && matches!(
+                    t.status,
+                    TransferStatus::Running | TransferStatus::Queued
+                )
+        })
     }
 
     /// Starts (or supplies a file for a pending remote `rz`) a ZMODEM upload on the active tab.
@@ -3461,7 +2779,7 @@ impl AppState {
                             },
                         })
                         .collect();
-                    tab.sftp.selected = None;
+                    tab.sftp.selected.clear();
                     tab.sftp.loading = false;
                     tab.sftp.error = None;
                     return true;
@@ -3485,28 +2803,42 @@ impl AppState {
                 }
             }
             SftpEvent::Done { id } => {
-                if let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) {
+                let tab = if let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) {
                     item.progress = 1.0;
                     item.speed.clear();
                     item.eta = "已完成".into();
                     item.status = TransferStatus::Done;
+                    Some(item.tab_id)
+                } else {
+                    None
+                };
+                if let Some(tab) = tab {
+                    self.dispatch_sftp_transfers(tab);
                     return true;
                 }
             }
             SftpEvent::Cancelled { id } => {
-                if let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) {
+                let tab = if let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == id) {
                     item.speed.clear();
                     item.eta = "已取消".into();
                     item.status = TransferStatus::Cancelled;
+                    Some(item.tab_id)
+                } else {
+                    None
+                };
+                if let Some(tab) = tab {
+                    self.dispatch_sftp_transfers(tab);
                     return true;
                 }
             }
             SftpEvent::Failed { context, id, error } => {
+                let mut dispatched = None;
                 if let Some(tid) = id
                     && let Some(item) = self.main.transfers.iter_mut().find(|t| t.id == tid)
                 {
                     item.eta = "失败".into();
                     item.status = TransferStatus::Failed(error.clone());
+                    dispatched = Some(item.tab_id);
                 }
                 if context != "upload"
                     && context != "download"
@@ -3520,7 +2852,28 @@ impl AppState {
                         .description(error),
                     tx,
                 );
+                if let Some(tab) = dispatched {
+                    self.dispatch_sftp_transfers(tab);
+                }
                 return true;
+            }
+            SftpEvent::OperationOk { context } => {
+                let _ = context;
+                let target = self.main.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
+                    tab.sftp.error = None;
+                    let session = tab.term.session.as_ref()?;
+                    let path = if tab.sftp.cwd.is_empty() {
+                        tab.sftp.home.clone()
+                    } else {
+                        tab.sftp.cwd.clone()
+                    };
+                    tab.sftp.loading = true;
+                    Some((session.sftp_tx.clone(), path))
+                });
+                if let Some((tx, path)) = target {
+                    let _ = tx.send(SftpCommand::List { path });
+                    return true;
+                }
             }
         }
         false
@@ -3702,7 +3055,7 @@ impl AppState {
             .main
             .transfers
             .iter()
-            .filter(|t| t.status == TransferStatus::Running)
+            .filter(|t| matches!(t.status, TransferStatus::Running | TransferStatus::Queued))
             .map(|t| t.tab_id)
             .collect();
         for tab in &mut self.main.tabs {
@@ -3761,6 +3114,18 @@ impl AppState {
             }
         }
         changed |= self.settings.reset_confirm.tick(now);
+        // Complete splits requested by session restore once connections are ready.
+        self.sync_pending_splits();
+        // Persist open-tab layout when it changed (throttled naturally by comparison).
+        if self.settings.restore_session {
+            let encoded = self.session_snapshot_encoded();
+            if encoded != self.last_session_sig {
+                let data = self.session_snapshot();
+                if crate::store::save_session(&data).is_ok() {
+                    self.last_session_sig = encoded;
+                }
+            }
+        }
         changed
     }
 }
@@ -3878,6 +3243,8 @@ mod tests {
             tab_id: tid,
             name: "big.bin".into(),
             is_upload: true,
+            local: std::path::PathBuf::new(),
+            remote: String::new(),
             progress: 0.2,
             speed: "1 MB/s".into(),
             eta: "10s".into(),
@@ -4107,6 +3474,9 @@ mod tests {
             target_label: "test".into(),
             username_host: "test".into(),
             source_target: None,
+            host_id: None,
+            is_local: false,
+            pending_split: false,
             sel_all: false,
             search_query: None,
             search_matches: Vec::new(),
@@ -4163,5 +3533,342 @@ mod tests {
             0,
             "typing returns the viewport to the live prompt"
         );
+    }
+
+    fn make_closed_port_host(s: &mut AppState) {
+        if let Some(h) = s.main.hosts.iter_mut().find(|h| h.id == 4) {
+            h.host = "127.0.0.1".into();
+            h.port = 1;
+            h.auth = AuthMethod::Password;
+            h.password = "x".into();
+        }
+    }
+
+    #[test]
+    fn session_persists_and_restores_tabs() {
+        let mut s = fresh_state("session-restore");
+        make_closed_port_host(&mut s);
+        let t1 = s.connect_host_inner(4, false).expect("first tab");
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == t1) {
+            tab.title = "custom-name".into();
+        }
+        let t2 = s.connect_host_inner(4, false).expect("second tab");
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == t2) {
+            tab.pending_split = true;
+        }
+        s.main.active_tab = Some(t2);
+        s.save_session_now();
+        let saved = crate::store::load_session().expect("session file");
+        assert_eq!(saved.tabs.len(), 2);
+        assert_eq!(saved.active, Some(1));
+        assert!(saved.tabs[1].split);
+
+        let mut restored = AppState::new();
+        assert_eq!(restored.main.tabs.len(), 2, "tabs restored on startup");
+        assert_eq!(restored.main.tabs[0].title, "custom-name");
+        assert_eq!(restored.main.tabs[0].host_id, Some(4));
+        assert!(restored.main.tabs[1].pending_split);
+        assert_eq!(
+            restored.main.active_tab,
+            Some(restored.main.tabs[1].id),
+            "active tab restored"
+        );
+        for id in restored.main.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
+            restored.close_tab(id);
+        }
+        for id in s.main.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
+            s.close_tab(id);
+        }
+    }
+
+    #[test]
+    fn reconnect_replaces_session_and_is_explicit() {
+        let mut s = fresh_state("reconnect");
+        make_closed_port_host(&mut s);
+        let id = s.connect_host_inner(4, false).expect("tab");
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
+            tab.term.feed(b"OLD_MARKER");
+            assert!(tab.term.text_lines.iter().any(|l| l.contains("OLD_MARKER")));
+        }
+        assert!(!s.reconnect_tab(9999), "unknown tab does nothing");
+        assert!(s.reconnect_tab(id));
+        let tab = s.active_tab().unwrap();
+        assert_eq!(tab.id, id, "reconnect keeps tab identity");
+        assert_eq!(tab.conn, ConnectionStatus::Connecting);
+        assert_eq!(tab.host_id, Some(4));
+        assert!(
+            !tab.term.text_lines.iter().any(|l| l.contains("OLD_MARKER")),
+            "reconnect starts a fresh terminal session"
+        );
+        s.close_tab(id);
+    }
+
+    #[test]
+    fn quick_connect_creates_ephemeral_tab_and_validates_spec() {
+        let mut s = fresh_state("quick-connect");
+        assert!(s.quick_connect("").is_err());
+        assert!(s.quick_connect("host:notaport").is_err());
+        let id = s.quick_connect("alice@127.0.0.1:1").expect("valid spec");
+        let tab = s.main.tabs.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(tab.title, "alice@127.0.0.1");
+        assert_eq!(tab.username_host, "alice@127.0.0.1");
+        assert_eq!(tab.target_label, "alice@127.0.0.1:1");
+        assert_eq!(tab.host_id, None);
+        assert_eq!(tab.source_target.as_ref().unwrap().port, 1);
+        s.close_tab(id);
+    }
+
+    #[test]
+    fn tab_rename_prompt_updates_title() {
+        let mut s = fresh_state("tab-rename");
+        let id = s.open_offline_tab("orig", "test", b"");
+        s.open_rename_tab(id);
+        assert!(s.prompt.is_some());
+        s.prompt.as_mut().unwrap().edit = TextEdit::new("新标签");
+        assert!(s.confirm_prompt());
+        assert_eq!(
+            s.main.tabs.iter().find(|t| t.id == id).unwrap().title,
+            "新标签"
+        );
+    }
+
+    #[test]
+    fn sidebar_tree_can_sort_by_recent_usage() {
+        let mut hosts = vec![
+            HostEntry { id: 1, name: "a".into(), ..HostEntry::default() },
+            HostEntry { id: 2, name: "b".into(), last_used: 300, ..HostEntry::default() },
+            HostEntry { id: 3, name: "c".into(), last_used: 100, ..HostEntry::default() },
+        ];
+        let tree = AppState::build_sidebar_tree_sorted(&[], &hosts, None, true);
+        let ids: Vec<u64> = tree
+            .iter()
+            .filter_map(|(n, _)| match n {
+                SidebarTreeNode::Host(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+        let tree = AppState::build_sidebar_tree_sorted(&[], &hosts, None, false);
+        let ids: Vec<u64> = tree
+            .iter()
+            .filter_map(|(n, _)| match n {
+                SidebarTreeNode::Host(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        hosts.clear();
+    }
+
+    fn sftp_test_tab(s: &mut AppState, name: &str) -> (TabId, tokio::sync::mpsc::UnboundedReceiver<SftpCommand>) {
+        let id = s.open_offline_tab(name, "test", b"");
+        let (handle, _cmd_rx, sftp_rx) = crate::transport::test_session_handle();
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
+            tab.term.session = Some(handle);
+            tab.sftp.cwd = "/remote".into();
+        }
+        (id, sftp_rx)
+    }
+
+    #[test]
+    fn sftp_transfer_queue_respects_concurrency() {
+        let mut s = fresh_state("sftp-queue");
+        let (id, mut sftp_rx) = sftp_test_tab(&mut s, "queue");
+        s.settings.sftp_concurrency = 2;
+        let dir = std::env::temp_dir().join(format!("zzzterm-sftp-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            s.sftp_download_named(
+                &format!("f{i}.txt"),
+                dir.join(format!("f{i}.txt")),
+            );
+        }
+        let counts = |s: &AppState, st: &TransferStatus| {
+            s.main
+                .transfers
+                .iter()
+                .filter(|t| &t.status == st)
+                .count()
+        };
+        assert_eq!(counts(&s, &TransferStatus::Running), 2);
+        assert_eq!(counts(&s, &TransferStatus::Queued), 2);
+        assert!(sftp_rx.try_recv().is_ok());
+        assert!(sftp_rx.try_recv().is_ok());
+        assert!(sftp_rx.try_recv().is_err(), "only concurrency-limit commands sent");
+
+        let first_done = s
+            .main
+            .transfers
+            .iter()
+            .find(|t| t.status == TransferStatus::Running)
+            .unwrap()
+            .id;
+        let mut tx = Tx::default();
+        assert!(s.apply_sftp_event(id, SftpEvent::Done { id: first_done }, &mut tx));
+        assert_eq!(counts(&s, &TransferStatus::Running), 2);
+        assert_eq!(counts(&s, &TransferStatus::Queued), 1);
+        assert!(sftp_rx.try_recv().is_ok(), "next queued transfer dispatched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sftp_overwrite_policy_skip_ask_confirm_and_overwrite() {
+        let mut s = fresh_state("sftp-overwrite");
+        let (_id, mut sftp_rx) = sftp_test_tab(&mut s, "overwrite");
+        let dir = std::env::temp_dir().join(format!("zzzterm-sftp-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("existing.txt");
+        std::fs::write(&local, b"old").unwrap();
+
+        s.settings.overwrite_policy = OverwritePolicy::Skip;
+        s.sftp_download_named("existing.txt", local.clone());
+        assert!(s.main.transfers.is_empty());
+        assert!(
+            s.active_tab().unwrap().sftp.error.as_deref().unwrap_or("").contains("跳过")
+        );
+
+        s.settings.overwrite_policy = OverwritePolicy::Ask;
+        s.sftp_download_named("existing.txt", local.clone());
+        assert!(s.main.transfers.is_empty());
+        assert!(matches!(
+            s.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::OverwriteDownloads { .. })
+        ));
+        assert!(s.accept_confirm());
+        assert_eq!(s.main.transfers.len(), 1);
+        assert!(matches!(
+            s.main.transfers[0].status,
+            TransferStatus::Running | TransferStatus::Queued
+        ));
+
+        s.settings.overwrite_policy = OverwritePolicy::Overwrite;
+        s.sftp_download_named("existing.txt", local.clone());
+        assert_eq!(s.main.transfers.len(), 2);
+
+        // Upload collision: remote list already has `dup.txt`.
+        let upload_local = dir.join("dup.txt");
+        std::fs::write(&upload_local, b"new").unwrap();
+        s.main.tabs[0].sftp.files.push(FileEntry {
+            kind: FileKind::File,
+            name: "dup.txt".into(),
+            meta: "3 B".into(),
+        });
+        s.settings.overwrite_policy = OverwritePolicy::Ask;
+        s.sftp_upload_local(upload_local.clone());
+        assert!(matches!(
+            s.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::OverwriteUpload { .. })
+        ));
+        assert!(s.accept_confirm());
+        assert_eq!(s.main.transfers.len(), 3);
+        assert!(s.main.transfers[2].is_upload);
+        // Drain queued/running command channel and clean up.
+        while sftp_rx.try_recv().is_ok() {}
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sftp_remote_operations_and_refresh_events() {
+        let mut s = fresh_state("sftp-ops");
+        let (id, mut sftp_rx) = sftp_test_tab(&mut s, "ops");
+        s.sftp_mkdir_in(id, "logs");
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Mkdir { path } => assert_eq!(path, "/remote/logs"),
+            other => panic!("expected Mkdir, got {other:?}"),
+        }
+        s.sftp_rename_in(id, "a.txt", "b.txt");
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Rename { from, to } => {
+                assert_eq!(from, "/remote/a.txt");
+                assert_eq!(to, "/remote/b.txt");
+            }
+            other => panic!("expected Rename, got {other:?}"),
+        }
+        s.main.tabs[0].sftp.files = vec![
+            FileEntry { kind: FileKind::File, name: "a.txt".into(), meta: "1 B".into() },
+            FileEntry { kind: FileKind::Dir, name: "old".into(), meta: "目录".into() },
+        ];
+        s.main.tabs[0].sftp.selected = vec![0, 1];
+        s.sftp_delete_selected();
+        assert!(matches!(
+            s.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::DeleteSftp { .. })
+        ));
+        assert!(s.accept_confirm());
+        let mut removed = Vec::new();
+        while let Ok(cmd) = sftp_rx.try_recv() {
+            if let SftpCommand::Remove { path, is_dir } = cmd {
+                removed.push((path, is_dir));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![("/remote/a.txt".to_string(), false), ("/remote/old".to_string(), true)]
+        );
+        // OperationOk triggers a directory refresh.
+        let mut tx = Tx::default();
+        assert!(s.apply_sftp_event(
+            id,
+            SftpEvent::OperationOk { context: "mkdir".into() },
+            &mut tx
+        ));
+        match sftp_rx.try_recv() {
+            Ok(SftpCommand::List { path }) => assert_eq!(path, "/remote"),
+            other => panic!("expected List refresh, got {other:?}"),
+        }
+        assert!(s.active_tab().unwrap().sftp.loading);
+    }
+
+    #[test]
+    fn mouse_report_routing_and_settings_persistence() {
+        let mut s = fresh_state("mouse-settings");
+        let id = s.open_offline_tab("mouse", "test", b"");
+        let (handle, mut cmd_rx, _sftp_rx) = crate::transport::test_session_handle();
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
+            tab.term.session = Some(handle);
+            tab.term.feed(b"\x1b[?1000h\x1b[?1006h");
+        }
+        assert!(s.pane_mouse_mode(id, false).enabled);
+        assert!(s.pane_mouse_mode(id, false).sgr);
+        assert!(s.send_pane_mouse_report(id, false, 0, 2, 3, false));
+        match cmd_rx.try_recv() {
+            Ok(crate::transport::TransportCommand::Input(bytes)) => {
+                assert_eq!(String::from_utf8_lossy(&bytes), "\x1b[<0;3;4M");
+            }
+            other => panic!("expected mouse report input, got {other:?}"),
+        }
+
+        s.settings.sort_by_recent = true;
+        s.settings.overwrite_policy = OverwritePolicy::Skip;
+        s.settings.ssh_config_path = "~/custom_ssh_config".into();
+        s.settings.export_include_secrets = true;
+        s.settings.persist().unwrap();
+        let loaded = SettingsState::load();
+        assert!(loaded.sort_by_recent);
+        assert_eq!(loaded.overwrite_policy, OverwritePolicy::Skip);
+        assert_eq!(loaded.ssh_config_path, "~/custom_ssh_config");
+        assert!(loaded.export_include_secrets);
+    }
+
+    #[test]
+    fn custom_ssh_config_path_import_and_export_workspace() {
+        let mut s = fresh_state("ssh-import-export");
+        let dir = std::env::temp_dir().join(format!("zzzterm-ssh-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config");
+        std::fs::write(&cfg, "Host custombox\n  HostName 192.0.2.77\n  User bob\n").unwrap();
+        s.settings.ssh_config_path = cfg.to_string_lossy().to_string();
+        assert_eq!(s.import_ssh_config().unwrap(), 1);
+        assert!(s.main.hosts.iter().any(|h| h.name == "custombox"));
+
+        s.settings.export_include_secrets = false;
+        let path = s.export_workspace_file().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("custombox"));
+        assert!(!text.contains("s3cret"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,11 @@ pub fn default_config_path() -> Option<PathBuf> {
     crate::store::home_dir().map(|h| h.join(".ssh").join("config"))
 }
 
+/// Expands `~` and `%d` in a user-configured SSH config path.
+pub fn expand_config_path(path: &str) -> PathBuf {
+    PathBuf::from(expand_home(path.trim()))
+}
+
 fn current_user() -> String {
     for key in ["USER", "USERNAME"] {
         if let Ok(v) = std::env::var(key)

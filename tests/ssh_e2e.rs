@@ -81,7 +81,9 @@ fn phase1_real_ssh_echo_hello_end_to_end() {
         );
     }
 
-    SettingsState::set_config_dir_override(Some(out_dir().join("test-config-ssh-e2e")));
+    let cfg_dir = out_dir().join("test-config-ssh-e2e");
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    SettingsState::set_config_dir_override(Some(cfg_dir));
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
 

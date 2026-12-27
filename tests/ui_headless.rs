@@ -444,6 +444,8 @@ fn sidebar_single_click_selects_double_click_connects() {
     isolate_config("sidebar-click-behavior");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.update(|s, _| {
+        // Keep the deterministic seed order for this click-behavior test.
+        s.settings.sort_by_recent = false;
         // Point staging host at a closed loopback port so a real connect attempt fails fast
         // instead of timing out in the background.
         if let Some(h) = s.main.hosts.iter_mut().find(|h| h.id == 4) {

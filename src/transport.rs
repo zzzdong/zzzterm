@@ -154,6 +154,17 @@ pub enum SftpCommand {
     Cancel {
         id: u64,
     },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Remove {
+        path: String,
+        is_dir: bool,
+    },
 }
 
 /// Events emitted from the SFTP subsystem worker; independent from terminal read loop.
@@ -182,6 +193,10 @@ pub enum SftpEvent {
         context: String,
         id: Option<u64>,
         error: String,
+    },
+    /// A one-shot filesystem operation (mkdir/rename/remove) succeeded.
+    OperationOk {
+        context: String,
     },
 }
 
@@ -253,6 +268,17 @@ fn make_session_parts(cloner: SessionClonerSlot) -> SessionChannelParts {
         sftp_rx,
         sftp_event_tx,
     }
+}
+
+/// Creates a detached session handle for unit tests that only inspect outbound commands.
+#[cfg(test)]
+pub fn test_session_handle() -> (
+    SshSessionHandle,
+    UnboundedReceiver<TransportCommand>,
+    UnboundedReceiver<SftpCommand>,
+) {
+    let parts = make_session_parts(Arc::new(Mutex::new(None)));
+    (parts.handle, parts.cmd_rx, parts.sftp_rx)
 }
 
 /// Opens a new SSH session channel (PTY + shell, plus its own SFTP channel loop) on an existing
@@ -2110,6 +2136,86 @@ async fn run_sftp_subsystem(
                 {
                     let _ = tx.send(true);
                 }
+            }
+            SftpCommand::Mkdir { path } => {
+                let sftp = sftp.clone();
+                let tx = event_tx.clone();
+                let wake = wake_cb.clone();
+                tokio::spawn(async move {
+                    match sftp.create_dir(path.clone()).await {
+                        Ok(()) => emit_sftp(
+                            &tx,
+                            SftpEvent::OperationOk {
+                                context: "mkdir".into(),
+                            },
+                            &wake,
+                        ),
+                        Err(e) => emit_sftp(
+                            &tx,
+                            SftpEvent::Failed {
+                                context: "mkdir".into(),
+                                id: None,
+                                error: format!("{path}: {e}"),
+                            },
+                            &wake,
+                        ),
+                    }
+                });
+            }
+            SftpCommand::Rename { from, to } => {
+                let sftp = sftp.clone();
+                let tx = event_tx.clone();
+                let wake = wake_cb.clone();
+                tokio::spawn(async move {
+                    match sftp.rename(from.clone(), to.clone()).await {
+                        Ok(()) => emit_sftp(
+                            &tx,
+                            SftpEvent::OperationOk {
+                                context: "rename".into(),
+                            },
+                            &wake,
+                        ),
+                        Err(e) => emit_sftp(
+                            &tx,
+                            SftpEvent::Failed {
+                                context: "rename".into(),
+                                id: None,
+                                error: format!("{from} -> {to}: {e}"),
+                            },
+                            &wake,
+                        ),
+                    }
+                });
+            }
+            SftpCommand::Remove { path, is_dir } => {
+                let sftp = sftp.clone();
+                let tx = event_tx.clone();
+                let wake = wake_cb.clone();
+                tokio::spawn(async move {
+                    let result = if is_dir {
+                        sftp.remove_dir(path.clone()).await
+                    } else {
+                        sftp.remove_file(path.clone()).await
+                    };
+                    match result {
+                        Ok(()) => emit_sftp(
+                            &tx,
+                            SftpEvent::OperationOk {
+                                context: "remove".into(),
+                            },
+                            &wake,
+                        ),
+                        Err(e) => emit_sftp(
+                            &tx,
+                            SftpEvent::Failed {
+                                context: "remove".into(),
+                                id: None,
+                                error: format!("{path}: {e}"),
+                            },
+                            &wake,
+                        ),
+                    }
+                });
             }
         }
     }

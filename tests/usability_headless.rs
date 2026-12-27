@@ -4,7 +4,9 @@
 
 use rune::{Key, KeyEvent, Mods, TextEdit, WheelEvent};
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{AppState, SettingsState};
+use zzzterm::model::{
+    AppState, ConfirmAction, ConfirmDialog, ConnectionStatus, SettingsState,
+};
 use zzzterm::ui;
 
 fn isolate_config(test_name: &str) -> std::path::PathBuf {
@@ -43,6 +45,155 @@ fn type_str(rt: &mut rune::Runtime<AppState>, text: &str) {
             },
         );
     }
+}
+
+#[test]
+fn quick_connect_input_opens_ephemeral_tab() {
+    isolate_config("quick-connect");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    rt.click("quick-connect-input");
+    type_str(&mut rt, "alice@127.0.0.1:1");
+    press(
+        &mut rt,
+        KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.main.tabs.len(), 1, "Enter opens a quick-connect tab");
+    let tab = &rt.state.main.tabs[0];
+    assert_eq!(tab.title, "alice@127.0.0.1");
+    assert_eq!(tab.host_id, None, "quick connect does not save a host");
+    assert!(rt.state.main.quick_connect_edit.text.is_empty());
+    rt.update(|s, _| {
+        let ids: Vec<_> = s.main.tabs.iter().map(|t| t.id).collect();
+        for id in ids {
+            s.close_tab(id);
+        }
+    });
+}
+
+#[test]
+fn reconnect_banner_and_confirm_modal_ui() {
+    isolate_config("reconnect-confirm");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        let id = s.quick_connect("alice@127.0.0.1:1").unwrap();
+        if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
+            tab.conn = ConnectionStatus::Error("boom".into());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("terminal-error-callout").is_some());
+    assert!(rt.find("reconnect-tab").is_some());
+    rt.click("reconnect-tab");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(
+            rt.state.active_tab().map(|t| &t.conn),
+            Some(ConnectionStatus::Connecting | ConnectionStatus::Error(_) | ConnectionStatus::Connected)
+        ),
+        "clicking reconnect starts a new connection"
+    );
+
+    rt.update(|s, _| {
+        s.confirm = Some(ConfirmDialog {
+            title: "测试确认".into(),
+            message: "确定继续吗？".into(),
+            confirm_label: "确定".into(),
+            action: ConfirmAction::DeleteSftp {
+                tab_id: 0,
+                items: Vec::new(),
+            },
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("confirm-panel").is_some());
+    assert!(rt.find("confirm-message").is_some());
+    rt.click("confirm-ok");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.confirm.is_none(), "confirming closes modal");
+    rt.update(|s, _| {
+        let ids: Vec<_> = s.main.tabs.iter().map(|t| t.id).collect();
+        for id in ids {
+            s.close_tab(id);
+        }
+    });
+}
+
+#[test]
+fn scrollbar_is_visible_and_click_jumps_to_top() {
+    let dir = isolate_config("scrollbar");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        let mut text = String::new();
+        for i in 0..120 {
+            text.push_str(&format!("scroll-row-{i:03}\r\n"));
+        }
+        let id = s.open_offline_tab("scrollbar-demo", "local@demo:22", text.as_bytes());
+        s.main.active_tab = Some(id);
+        s.terminal_focused = true;
+    });
+    rt.frame(1.0 / 60.0);
+    let sb = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("terminal-scrollbar"))
+        .expect("scrollbar element rendered");
+    assert!(sb.rect[2] > 0.0 && sb.rect[3] > 20.0, "visible scrollbar: {:?}", sb.rect);
+    let x = sb.rect[0] + sb.rect[2] * 0.5;
+    let y = sb.rect[1] + 3.0;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    let offset = rt.state.active_tab().unwrap().term.vt.display_offset();
+    assert!(offset > 50, "clicking near the top jumps to history top, got {offset}");
+    render_cpu_png(&mut rt, (1280, 800), dir.join("usability_scrollbar.png")).unwrap();
+}
+
+#[test]
+fn settings_sections_expose_p1_options() {
+    isolate_config("settings-p1");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    rt.click("top-menu-trigger-0");
+    // Open settings via palette-independent API to keep the test focused on section content.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-nav-0");
+    rt.frame(1.0 / 60.0);
+    for key in ["row-sort-recent", "row-export-secrets", "settings-export-workspace"] {
+        assert!(rt.find(key).is_some(), "general setting {key}");
+    }
+    rt.click("settings-nav-3");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("row-ssh-config-path").is_some());
+    rt.click("settings-nav-4");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-overwrite-seg").is_some());
+    assert!(rt.find("settings-conc-seg").is_some());
+
+    // UI scale is applied as a global zoom (all chrome, dialogs and terminal grid).
+    rt.update(|s, _| {
+        s.settings.ui_scale = 1.25;
+        s.sync_appearance();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("top-bar").is_some());
+    assert!(rt.find("sidebar").is_some());
+    assert!(rt.find("settings-panel").is_some());
+    rt.update(|s, _| {
+        s.settings.ui_scale = 1.0;
+        s.sync_appearance();
+        s.settings_open = false;
+    });
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]

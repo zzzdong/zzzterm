@@ -49,7 +49,7 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
                 .icon(&icons::PLUS)
                 .shortcut(&[sc, "T"])
                 .into(),
-            MenuItem::new("import-ssh-config", "导入 ~/.ssh/config 主机…")
+            MenuItem::new("import-ssh-config", "导入 SSH 配置主机…")
                 .icon(&icons::SERVER)
                 .into(),
             MenuItem::new("open-settings", "设置…")
@@ -103,6 +103,7 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
                 .icon(&icons::TERMINAL)
                 .into(),
             MenuItem::new("disconnect-active", "断开当前标签页").into(),
+            MenuItem::new("reconnect-active", "重连当前标签页").into(),
             MenuEntry::Separator,
             MenuItem::new("next-tab", "下一个标签页").into(),
         ],
@@ -197,6 +198,17 @@ fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
             }
         }
         "disconnect-active" => s.close_active_tab(),
+        "reconnect-active" => {
+            if let Some(tab_id) = s.main.active_tab
+                && s.reconnect_tab(tab_id)
+            {
+                s.toasts.push(
+                    anomaly_rune_ui::Toast::warning("正在重新连接")
+                        .description("将建立新的 SSH 会话，原滚动历史不会保留"),
+                    tx,
+                );
+            }
+        }
         "next-tab" => {
             if !s.main.tabs.is_empty() {
                 let cur = s
@@ -672,6 +684,12 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
     } else {
         pal.bg_dark
     };
+    let connected_count = s
+        .main
+        .hosts
+        .iter()
+        .filter(|h| h.status == HostStatus::Connected)
+        .count();
     let col_el = col()
         .key("sidebar")
         .w(s.settings.sidebar_width as f32)
@@ -688,10 +706,26 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
                 .center_y()
                 .justify_between()
                 .child(
-                    text("连接")
-                        .key("sidebar-title")
-                        .font(p.strong())
-                        .color(pal.text),
+                    row()
+                        .key("sidebar-title-row")
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text("连接")
+                                .key("sidebar-title")
+                                .font(p.strong())
+                                .color(pal.text),
+                        )
+                        .child(
+                            text(format!("{connected_count} 已连接"))
+                                .key("sidebar-connected-count")
+                                .font(p.meta())
+                                .color(if connected_count > 0 {
+                                    pal.success
+                                } else {
+                                    pal.text_muted
+                                }),
+                        ),
                 )
                 .child(
                     row()
@@ -727,15 +761,50 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
                 ),
         )
         .child(
-            col().key("sidebar-search").w_full().px(10.0).pb(8.0).child(
-                TextInput::new(&s.main.host_filter_edit)
-                    .placeholder("搜索主机…")
-                    .label("搜索主机")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.main.host_filter_edit)
-                    .build(p.k)
-                    .key("host-filter-input"),
-            ),
+            col()
+                .key("sidebar-search")
+                .w_full()
+                .px(10.0)
+                .pb(8.0)
+                .gap(4.0)
+                .child(
+                    TextInput::new(&s.main.host_filter_edit)
+                        .placeholder("搜索主机…")
+                        .label("搜索主机")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.main.host_filter_edit)
+                        .build(p.k)
+                        .key("host-filter-input"),
+                )
+                .child(
+                    TextInput::new(&s.main.quick_connect_edit)
+                        .placeholder("快速连接 user@host[:port]")
+                        .label("快速连接")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.main.quick_connect_edit)
+                        .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
+                            if ev.key != rune::Key::Enter {
+                                return false;
+                            }
+                            let spec = s.main.quick_connect_edit.text.clone();
+                            match s.quick_connect(&spec) {
+                                Ok(_) => {
+                                    s.main.quick_connect_edit = rune::TextEdit::new("");
+                                }
+                                Err(e) => {
+                                    s.toasts.push(
+                                        anomaly_rune_ui::Toast::danger("快速连接失败")
+                                            .description(e),
+                                        tx,
+                                    );
+                                }
+                            }
+                            tx.instant();
+                            true
+                        })
+                        .build(p.k)
+                        .key("quick-connect-input"),
+                ),
         );
 
     let filter_q = if s.main.host_filter_edit.text.trim().is_empty() {
@@ -743,8 +812,12 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
     } else {
         Some(s.main.host_filter_edit.text.trim())
     };
-    let tree =
-        crate::model::AppState::build_sidebar_tree(&s.main.folders, &s.main.hosts, filter_q);
+    let tree = crate::model::AppState::build_sidebar_tree_sorted(
+        &s.main.folders,
+        &s.main.hosts,
+        filter_q,
+        s.settings.sort_by_recent,
+    );
 
     let mut list = col()
         .key("sidebar-list")
@@ -873,6 +946,7 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
                         m.close();
                     }
                     let menu = PopupMenu::new()
+                        .item(PopupItem::new("tab-rename", "重命名标签页"))
                         .item(PopupItem::new("tab-duplicate", "复制标签页"))
                         .item(PopupItem::new("tab-clone-channel", "复制会话").enabled(can_clone))
                         .separator()
@@ -887,6 +961,9 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
                         move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
                             s.open_menu = None;
                             match picked {
+                                Some("tab-rename") => {
+                                    s.open_rename_tab(id);
+                                }
                                 Some("tab-duplicate") => {
                                     s.duplicate_tab(id);
                                 }
@@ -1055,6 +1132,7 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
 // TerminalBody (El::grid or EmptyState)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn term_grid_el(
     t: &crate::model::TabState,
     pal: Palette,
@@ -1115,7 +1193,49 @@ fn term_grid_el_right(
     g
 }
 
-/// Converts a drag gesture on a terminal pane into a text selection in that pane.
+fn cell_at_pointer(
+    s: &AppState,
+    x: f32,
+    y: f32,
+    cols: u16,
+    rows: u16,
+) -> (u16, u16) {
+    let cw = s.settings.terminal_cell_w().max(1.0);
+    let ch = s.settings.terminal_cell_h().max(1.0);
+    let col = ((x.max(0.0) / cw).floor() as i64).clamp(0, (cols as i64 - 1).max(0)) as u16;
+    let row = ((y.max(0.0) / ch).floor() as i64).clamp(0, (rows as i64 - 1).max(0)) as u16;
+    (col, row)
+}
+
+/// Handles wheel input on a pane: passes SGR/X10 wheel reports to apps in mouse mode,
+/// otherwise scrolls the history viewport.
+fn handle_terminal_wheel(
+    s: &mut AppState,
+    e: &rune::WheelEvent,
+    tx: &mut Tx,
+    tab_id: TabId,
+    right: bool,
+) -> bool {
+    let mouse = s.pane_mouse_mode(tab_id, right);
+    if mouse.enabled && !e.mods.shift {
+        let (cols, rows) = s.pane_size(tab_id, right).unwrap_or((80, 24));
+        let (col, row) = cell_at_pointer(s, e.x, e.y, cols, rows);
+        let up = e.dy > 0.0 || e.ticks.is_some_and(|t| t > 0.0);
+        let button = if up { 64 } else { 65 };
+        if s.send_pane_mouse_report(tab_id, right, button, col, row, false) {
+            tx.instant();
+        }
+        return true;
+    }
+    let delta = wheel_scroll_lines(e, s.settings.terminal_cell_h());
+    if s.scroll_pane(tab_id, right, delta) {
+        tx.instant();
+    }
+    true
+}
+
+/// Converts a drag gesture on a terminal pane into selection, hyperlink click, or app
+/// mouse report. Dragging past the top/bottom edge auto-scrolls history one line per event.
 fn handle_terminal_drag(
     s: &mut AppState,
     d: &rune::Drag,
@@ -1125,19 +1245,135 @@ fn handle_terminal_drag(
 ) {
     let cw = s.settings.terminal_cell_w().max(1.0);
     let ch = s.settings.terminal_cell_h().max(1.0);
-    let col = (d.x.max(0.0) / cw).floor() as u16;
-    let row = (d.y.max(0.0) / ch).floor() as u16;
-    let changed = match d.phase {
+    let (cols, rows) = s.pane_size(tab_id, right).unwrap_or((80, 24));
+    let raw_col = (d.x.max(0.0) / cw).floor().min(u16::MAX as f32) as u16;
+    let raw_row = (d.y.max(0.0) / ch).floor().min(u16::MAX as f32) as u16;
+    let mouse = s.pane_mouse_mode(tab_id, right);
+    let press_shift = d.press_mods.shift;
+
+    match d.phase {
         rune::Phase::Down => {
-            s.begin_terminal_selection(tab_id, right, row, col);
-            true
+            let col = raw_col.min(cols.saturating_sub(1));
+            let row = raw_row.min(rows.saturating_sub(1));
+            if mouse.enabled && !press_shift {
+                let button = match tx.button() {
+                    rune::PointerButton::Middle => 1,
+                    rune::PointerButton::Secondary => 2,
+                    _ => 0,
+                };
+                s.send_pane_mouse_report(tab_id, right, button, col, row, false);
+                tx.instant();
+                return;
+            }
+            if (d.press_mods.ctrl || d.press_mods.cmd)
+                && d.clicks == 1
+                && let Some(uri) = s.pane_hyperlink_at(tab_id, right, row, col)
+            {
+                let _ = tx.open_url(&uri);
+                return;
+            }
+            s.begin_terminal_selection(tab_id, right, row, col, d.clicks);
+            tx.instant();
         }
-        rune::Phase::Move => s.update_terminal_selection(tab_id, right, row, col),
-        rune::Phase::Up => s.finish_terminal_selection(tab_id, right, row, col),
-    };
-    if changed {
-        tx.instant();
+        rune::Phase::Move => {
+            if mouse.enabled && !press_shift {
+                if mouse.drag || mouse.motion {
+                    let col = raw_col.min(cols.saturating_sub(1));
+                    let row = raw_row.min(rows.saturating_sub(1));
+                    s.send_pane_mouse_report(tab_id, right, 32, col, row, false);
+                    tx.instant();
+                }
+                return;
+            }
+            let mut scrolled = false;
+            let row = if d.y < 0.0 {
+                if s.scroll_pane(tab_id, right, 1) {
+                    scrolled = true;
+                }
+                0
+            } else if d.y >= d.h {
+                if s.scroll_pane(tab_id, right, -1) {
+                    scrolled = true;
+                }
+                rows.saturating_sub(1)
+            } else {
+                raw_row.min(rows.saturating_sub(1))
+            };
+            let col = raw_col.min(cols.saturating_sub(1));
+            let changed = s.update_terminal_selection(tab_id, right, row, col);
+            if changed || scrolled {
+                tx.instant();
+            }
+        }
+        rune::Phase::Up => {
+            if mouse.enabled && !press_shift {
+                let col = raw_col.min(cols.saturating_sub(1));
+                let row = raw_row.min(rows.saturating_sub(1));
+                s.send_pane_mouse_report(tab_id, right, 0, col, row, true);
+                tx.instant();
+                return;
+            }
+            let col = raw_col.min(cols.saturating_sub(1));
+            let row = raw_row.min(rows.saturating_sub(1));
+            if s.finish_terminal_selection(tab_id, right, row, col) {
+                tx.instant();
+            }
+        }
     }
+}
+
+/// Builds the overlay scrollbar thumb/track for a pane (None when there is no history).
+fn terminal_scrollbar_el(
+    s: &AppState,
+    tab_id: TabId,
+    right: bool,
+    pal: Palette,
+) -> Option<El> {
+    let (offset, history, lines) = s.pane_scroll_info(tab_id, right)?;
+    if history == 0 {
+        return None;
+    }
+    let p = (offset as f32 / history as f32).clamp(0.0, 1.0);
+    let visible = (lines as f32 / (history + lines as usize) as f32).clamp(0.06, 1.0);
+    let center = 1.0 - p;
+    const SEGS: usize = 12;
+    let mut track = col()
+        .key(if right {
+            "terminal-scrollbar-right"
+        } else {
+            "terminal-scrollbar"
+        })
+        .pin(None, Some(2.0), Some(2.0), Some(2.0))
+        .w(6.0)
+        .gap(1.0)
+        .hit()
+        .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+            let ratio = if d.h > 0.0 {
+                (1.0 - (d.y / d.h).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if s.scroll_pane_ratio(tab_id, right, ratio) {
+                tx.instant();
+            }
+        });
+    for i in 0..SEGS {
+        let c = (i as f32 + 0.5) / SEGS as f32;
+        let in_thumb = (c - center).abs() <= visible * 0.5;
+        track = track.child(
+            el()
+                .key(format!("scrollbar-seg-{i}"))
+                .w_full()
+                .grow(1.0)
+                .radius(2.0)
+                .fill(if in_thumb {
+                    pal.accent.alpha(0.9)
+                } else {
+                    pal.border.alpha(0.35)
+                }),
+        );
+    }
+    Some(track)
 }
 
 /// Converts a wheel delta (content-movement points/ticks) into history lines to scroll.
@@ -1194,11 +1430,7 @@ fn terminal_surface_el(
             tx.instant();
         })
         .on_wheel(move |s: &mut AppState, e: rune::WheelEvent, tx: &mut Tx| {
-            let delta = wheel_scroll_lines(&e, s.settings.terminal_cell_h());
-            if s.scroll_pane(tab_id, right, delta) {
-                tx.instant();
-            }
-            true
+            handle_terminal_wheel(s, &e, tx, tab_id, right)
         })
         .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
             handle_terminal_drag(s, d, tx, tab_id, right);
@@ -1295,30 +1527,92 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
     };
 
     let mut body = body;
-    if let ConnectionStatus::Error(msg) = &tab.conn {
-        body = body.child(
-            Callout::danger("terminal-error-callout", "SSH 连接错误")
-                .description(msg.clone())
-                .build(p),
-        );
+    let tab_id = tab.id;
+    let banner: Option<(&'static str, &'static str, String)> = match &tab.conn {
+        ConnectionStatus::Error(msg) => Some((
+            "terminal-error-callout",
+            "SSH 连接错误",
+            msg.clone(),
+        )),
+        ConnectionStatus::Disconnected => tab
+            .term
+            .disconnect_reason
+            .clone()
+            .filter(|_| tab.source_target.is_some())
+            .map(|reason| {
+                (
+                    "terminal-disconnect-callout",
+                    "连接已断开",
+                    reason,
+                )
+            }),
+        _ => None,
+    };
+    if let Some((key, title, msg)) = banner {
+        let can_reconnect = tab.source_target.is_some() || tab.host_id.is_some();
+        let mut banner_row = row()
+            .key("terminal-conn-banner")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .child(Callout::danger(key, title).description(msg).build(p)),
+            );
+        if can_reconnect {
+            banner_row = banner_row.child(
+                Button::new("重新连接")
+                    .tone(ButtonTone::Primary)
+                    .key("reconnect-tab")
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if s.reconnect_tab(tab_id) {
+                            s.toasts.push(
+                                anomaly_rune_ui::Toast::warning("正在重新连接")
+                                    .description("将建立新的 SSH 会话，原滚动历史不会保留"),
+                                tx,
+                            );
+                        }
+                        tx.instant();
+                    })
+                    .build(p),
+            );
+        }
+        body = body.child(banner_row);
     }
 
     if let Some(card) = zmodem_card(s, p, pal) {
         body = body.child(card);
     }
 
-    let tab_id = tab.id;
     let blink_on = !s.settings.cursor_blink || ((s.now * 1.6).rem_euclid(1.0)) < 0.5;
     let cell_w = s.settings.terminal_cell_w();
     let cell_h = s.settings.terminal_cell_h();
     let left_grid = term_grid_el(tab, pal, "", cell_w, cell_h, blink_on, tab_id, false);
     let left_has_sel = tab.sel_all || tab.term.has_pointer_selection();
-    let surface = terminal_surface_el("terminal-surface", tab_id, false, left_has_sel, left_grid);
+    let mut left_content = col()
+        .key("terminal-left-content")
+        .w_full()
+        .h_full()
+        .child(left_grid);
+    if let Some(sb) = terminal_scrollbar_el(s, tab_id, false, pal) {
+        left_content = left_content.child(sb);
+    }
+    let surface = terminal_surface_el("terminal-surface", tab_id, false, left_has_sel, left_content);
 
     let view_content: El = if tab.split {
         let right_has_sel =
             tab.sel_all || tab.term_right.as_ref().is_some_and(|t| t.has_pointer_selection());
         let right_grid = term_grid_el_right(tab, pal, cell_w, cell_h, blink_on, tab_id);
+        let mut right_content = col()
+            .key("terminal-right-content")
+            .w_full()
+            .h_full()
+            .child(right_grid);
+        if let Some(sb) = terminal_scrollbar_el(s, tab_id, true, pal) {
+            right_content = right_content.child(sb);
+        }
         let right_surface = col()
             .key("split-right-surface")
             .w_full()
@@ -1349,11 +1643,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                 tx.instant();
             })
             .on_wheel(move |s: &mut AppState, e: rune::WheelEvent, tx: &mut Tx| {
-                let delta = wheel_scroll_lines(&e, s.settings.terminal_cell_h());
-                if s.scroll_pane(tab_id, true, delta) {
-                    tx.instant();
-                }
-                true
+                handle_terminal_wheel(s, &e, tx, tab_id, true)
             })
             .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
                 handle_terminal_drag(s, d, tx, tab_id, true);
@@ -1411,7 +1701,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                 );
                 tx.instant();
             })
-            .child(right_grid);
+            .child(right_content);
 
         row()
             .key("terminal-split-row")
@@ -1718,6 +2008,7 @@ fn transfer_item(t: &TransferState, pal: Palette) -> El {
     }
 
     let status_text = match &t.status {
+        TransferStatus::Queued => "排队中".to_string(),
         TransferStatus::Running => {
             if t.speed.is_empty() {
                 t.eta.clone()
@@ -1824,7 +2115,39 @@ fn sftp_file_row(
             Color::TRANSPARENT
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.sftp_activate_entry(i);
+            let mods = tx.mods();
+            let multi = mods.ctrl || mods.cmd || mods.shift;
+            s.sftp_click_entry(i, multi);
+            tx.instant();
+        })
+        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+            if let Some(tab) = s.active_tab()
+                && !tab.sftp.selected.contains(&i)
+            {
+                s.sftp_select(i);
+            }
+            for m in &mut s.menus {
+                m.close();
+            }
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("sftp-file-download", "下载"))
+                .item(PopupItem::new("sftp-file-rename", "重命名"))
+                .separator()
+                .item(PopupItem::new("sftp-file-delete", "删除").destructive(true));
+            tx.popup_menu(
+                menu,
+                (p.x, p.y),
+                |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                    s.open_menu = None;
+                    match picked {
+                        Some("sftp-file-download") => s.sftp_download_selected(),
+                        Some("sftp-file-rename") => s.sftp_request_rename(),
+                        Some("sftp-file-delete") => s.sftp_delete_selected(),
+                        _ => {}
+                    }
+                    tx.instant();
+                },
+            );
             tx.instant();
         })
         .child(icon(glyph, 13.0).color(icon_color))
@@ -1854,6 +2177,7 @@ pub fn sftp_panel(s: &AppState, p: Paint, pal: Palette) -> El {
         });
 
     let ready = active.is_some_and(|t| t.sftp.ready);
+    let has_sftp_selection = active.is_some_and(|t| !t.sftp.selected.is_empty());
     if let Some(tab) = active.filter(|t| t.sftp.ready) {
         if let Some(err) = &tab.sftp.error {
             files_col = files_col.child(
@@ -1886,7 +2210,7 @@ pub fn sftp_panel(s: &AppState, p: Paint, pal: Palette) -> El {
             );
         }
         for (i, f) in tab.sftp.files.iter().enumerate() {
-            let selected = tab.sftp.selected == Some(i);
+            let selected = tab.sftp.selected.contains(&i);
             files_col = files_col.child(sftp_file_row(i, f, selected, p, pal));
         }
         if tab.sftp.files.is_empty() && !tab.sftp.loading {
@@ -2051,6 +2375,38 @@ pub fn sftp_panel(s: &AppState, p: Paint, pal: Palette) -> El {
                         .key("sftp-refresh")
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.sftp_refresh();
+                            tx.instant();
+                        })
+                        .build(p),
+                ),
+        )
+        .child(
+            row()
+                .key("sftp-toolbar-ops")
+                .w_full()
+                .px(8.0)
+                .pb(4.0)
+                .gap(4.0)
+                .child(
+                    Button::new("新建文件夹")
+                        .size(ButtonSize::Small)
+                        .tone(ButtonTone::GhostMuted)
+                        .disabled(!ready)
+                        .key("sftp-mkdir")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.sftp_request_mkdir();
+                            tx.instant();
+                        })
+                        .build(p),
+                )
+                .child(
+                    Button::new("删除所选")
+                        .size(ButtonSize::Small)
+                        .tone(ButtonTone::GhostMuted)
+                        .disabled(!ready || !has_sftp_selection)
+                        .key("sftp-delete")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.sftp_delete_selected();
                             tx.instant();
                         })
                         .build(p),
