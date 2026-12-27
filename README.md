@@ -111,7 +111,7 @@
 
 ### 环境要求
 
-- **Rust 工具链**：Edition 2024（`resolver = "3"`）。开发验证使用 `rustc 1.103.0-nightly`，建议使用较新的 stable 或 nightly 工具链（Rune 固定 git rev 可能需要较新编译器特性）。
+- **Rust 工具链**：Edition 2024（`resolver = "3"`）。已在 `rustc 1.101.0` stable 上通过格式、Clippy、构建与测试验证；建议使用 1.101.0 或更新的 stable 工具链。
 - **依赖拉取**：所有 Rune 相关 crate 固定在同一 git rev（`fe9b5cfd5409a32d66958d3ecad4645197ae2c75`），`anomaly-rune-ui` 固定为 `c173ff532bf40f114d5deabdd90ddb261b7c2934`，无 `[patch.crates-io]` 覆盖。首次构建需联网拉取这些 git 依赖。
 - **Linux 图形运行库**：正常窗口运行需要系统具备常规 Wayland/X11、字体渲染与 GPU 后端运行库；无显示环境下可用无头测试与 CPU PNG 渲染进行完整验证。
 
@@ -135,6 +135,8 @@ cargo build --release --offline
 `.github/workflows/ci.yml` 在推送 `develop`/`main`、`v*` 标签、PR 与手动触发时执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 离线单元测试/无头 UI 测试，以及 Linux 隔离 sshd 端到端测试（`scripts/with-test-sshd.sh`）。
 
 `build-windows` 作业通过 `cargo build --release --locked` 生成便携发行包 `zzzterm-<version>-windows-x86_64.zip`（含 `zzzterm.exe`、`README.md`、`LICENSE`）与 `.sha256` 校验文件，并作为 workflow artifact 上传；推送 `v*` 标签时自动发布到 GitHub Release。
+
+0.1.0 仅提供 Windows x86_64 便携包；Linux/macOS 可按上文从源码构建，暂不提供对应发行包与安装包签名。
 
 ## 使用指南
 
@@ -228,6 +230,7 @@ cargo run --release --example grid_bench
 - **应用鼠标模式**：支持左键点击/拖动/滚轮透传与 SGR/X10 编码；右/中键透传与更多厂商私有模式计划在 P2 补齐。
 - **触发器管理界面**：触发器引擎与单元测试已内置，但设置/管理 UI 与持久化尚未提供。
 - **键位与编码**：快捷键页面为只读；终端文本按 UTF-8 处理，`encoding` 设置仅保存偏好。
+- **凭据存储**：工作区中的密码与私钥口令目前以明文保存（Unix 下目录/文件权限收紧为 `0700`/`0600`，Windows 下依赖用户目录 ACL；JSON 导出默认脱敏）；系统密钥链/加密存储计划在后续版本提供。
 - **e2e 环境**：依赖 Linux 隔离 `sshd` 与 `lrzsz` 的端到端测试请在 Linux 环境运行 `./scripts/with-test-sshd.sh cargo test --offline`。
 
 ## 许可证

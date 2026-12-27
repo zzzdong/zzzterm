@@ -2,10 +2,10 @@
 //! `learn_known_hosts` functions to persist accepted SSH host public keys
 //! and check them on connection to prevent MITM attacks.
 //!
-//! Uses `~/.config/zzzterm/known_hosts` by default, overridable via
-//! `ZZZTERM_KNOWN_HOSTS` env var or tests.
+//! Uses `<config_dir>/known_hosts` by default (`~/.config/zzzterm/known_hosts`
+//! on Unix, `%USERPROFILE%/.config/zzzterm/known_hosts` on Windows), overridable
+//! via `ZZZTERM_KNOWN_HOSTS` or `ZZZTERM_CONFIG_DIR`.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
@@ -51,15 +51,13 @@ impl KnownHosts {
         Self { path, policy }
     }
 
-    /// Default store: `~/.config/zzzterm/known_hosts` with `Accept` policy.
+    /// Default store: `ZZZTERM_KNOWN_HOSTS`, otherwise `<config_dir>/known_hosts`,
+    /// with `Accept` policy. Uses the same cross-platform directory resolution as
+    /// workspace/settings so Windows without `HOME` does not fall back to CWD.
     pub fn default_store() -> Self {
         let path = std::env::var_os("ZZZTERM_KNOWN_HOSTS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join(".config/zzzterm/known_hosts"))
-                    .unwrap_or_else(|| PathBuf::from("known_hosts"))
-            });
+            .unwrap_or_else(|| crate::store::config_dir().join("known_hosts"));
         Self::new(path, HostKeyPolicy::default())
     }
 
@@ -82,7 +80,7 @@ impl KnownHosts {
             };
         };
 
-        match russh::keys::check_known_hosts(host, port, &ssh_pk) {
+        match russh::keys::check_known_hosts_path(host, port, &ssh_pk, &self.path) {
             Ok(true) => HostKeyCheckResult::Accepted { fingerprint },
             Ok(false) => {
                 // No key recorded for this host (unknown).
@@ -167,6 +165,16 @@ pub fn server_key_parts(key: &PublicKeyOrCertificate) -> Option<(String, String,
     }
 }
 
+/// OpenSSH known_hosts host pattern for `host:port`: bare host on port 22,
+/// `[host]:port` otherwise. russh's `check_known_hosts_path` matches this exact form.
+fn host_pattern(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
 /// Learns (adds) a host key to the known_hosts file at `path`.
 fn learn(
     host: &str,
@@ -177,26 +185,17 @@ fn learn(
     let Some((_fingerprint, ssh_pk)) = key_parts(key) else {
         return Err("cannot extract key parts".to_string());
     };
+    // Standard OpenSSH known_hosts line: `<pattern> <algorithm> <base64-wire-key> [comment]`.
     let openssh = ssh_pk.to_string();
-    let line = format!("{host}:{port} {openssh}\n");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    // Append if not already present
+    let pattern = host_pattern(host, port);
+    let line = format!("{pattern} {openssh}\n");
+    // Append only when this exact host pattern + key is not already recorded.
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|l| l.contains(&format!("{host}:{port}")))
-    {
+    if existing.lines().any(|l| l.trim() == line.trim()) {
         return Ok(());
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?
-        .write_all(line.as_bytes())
-        .map_err(|e| e.to_string())
+    crate::store::write_private_file(path, line.as_bytes(), true)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Returns saved keys for a host from the known_hosts file as fingerprints.
@@ -204,11 +203,7 @@ fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String>
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let host_port = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
+    let host_port = host_pattern(host, port);
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -216,7 +211,7 @@ fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String>
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
+        if parts.len() < 2 {
             continue;
         }
         let hosts_field = parts[0];
@@ -227,7 +222,9 @@ fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String>
             || hosts_field == format!("[{host}]:{port}")
             || hosts_field == "*"
         {
-            let b64 = parts[2];
+            // Standard format is `<pattern> <algorithm> <base64>`; also tolerate
+            // two-field `<pattern> <base64>` lines for mismatch reporting.
+            let b64 = if parts.len() >= 3 { parts[2] } else { parts[1] };
             if let Some(raw) = base64_decode(b64) {
                 out.push(key_fingerprint(&raw));
             }
@@ -348,6 +345,82 @@ mod tests {
         let saved = saved_host_keys("example.com", 22, &path);
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0], "ab:cd:ef:01");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learn_and_check_use_configured_store_for_any_port() {
+        use russh::keys::{PrivateKey, PublicKey, PublicKeyOrCertificate};
+
+        const KEY1: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/gAAAJBmUfhGZlH4\n\
+RgAAAAtzc2gtZWQyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/g\n\
+AAAEAl/d4m5TzFyxih+WRevaqj2UG4v2a2XVNrgd8yy3sbZgB5dTx2/xZDO9xt3dVx4HRz\n\
+X8qNe1ELozt/ZMjFDCb+AAAACE1vQE1vLVBDAQIDBAU=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+        const KEY2: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACDMvWltCG86DE20IAhnpcEV5fXzdchWIyzgQKtRwSW0bAAAAJD9I2cf/SNn\n\
+HwAAAAtzc2gtZWQyNTUxOQAAACDMvWltCG86DE20IAhnpcEV5fXzdchWIyzgQKtRwSW0bA\n\
+AAAEAKmKt0H57jc/TAWmDqxe8skk7UhgbU9+qNv8cBD5bws8y9aW0IbzoMTbQgCGelwRXl\n\
+9fN1yFYjLOBAq1HBJbRsAAAACE1vQE1vLVBDAQIDBAU=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
+        let dir = std::env::temp_dir().join(format!("zzzterm-kh-learn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("known_hosts");
+
+        // Real SSH server keys carry no comment; `PartialEq` on ssh_key::PublicKey
+        // includes the comment, so strip the private key's comment to emulate them.
+        let pk1 = {
+            let pk = PrivateKey::from_openssh(KEY1).unwrap().public_key().clone();
+            PublicKey::new(pk.key_data().clone(), "")
+        };
+        let pk2 = {
+            let pk = PrivateKey::from_openssh(KEY2).unwrap().public_key().clone();
+            PublicKey::new(pk.key_data().clone(), "")
+        };
+        let fp1 = key_fingerprint(&pk1.to_bytes().unwrap());
+        let key1 = PublicKeyOrCertificate::from(pk1.clone());
+        let key2 = PublicKeyOrCertificate::from(pk2);
+
+        // Non-22 port must be stored in OpenSSH's [host]:port form so russh can match it.
+        learn("example.com", 2222, &path, &key1).unwrap();
+        learn("example.com", 2222, &path, &key1).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        assert!(
+            fields.len() >= 3,
+            "expected `<pattern> <algorithm> <base64>` line"
+        );
+        assert_eq!(fields[0], "[example.com]:2222");
+        assert_eq!(fields[1], "ssh-ed25519");
+        assert_eq!(text.lines().count(), 1, "duplicate learn must not append");
+        assert!(russh::keys::check_known_hosts_path("example.com", 2222, &pk1, &path).unwrap());
+
+        let strict = KnownHosts::new(path.clone(), HostKeyPolicy::Strict);
+        assert_eq!(
+            strict.check("example.com", 2222, &key1),
+            HostKeyCheckResult::Accepted {
+                fingerprint: fp1.clone()
+            }
+        );
+        assert!(matches!(
+            strict.check("example.com", 2222, &key2),
+            HostKeyCheckResult::RejectedMismatch { .. }
+        ));
+        assert!(matches!(
+            strict.check("other.example", 2222, &key1),
+            HostKeyCheckResult::RejectedUnknown { .. }
+        ));
+
+        // Port 22 uses the bare hostname pattern.
+        learn("example.com", 22, &path, &key1).unwrap();
+        assert_eq!(
+            strict.check("example.com", 22, &key1),
+            HostKeyCheckResult::Accepted { fingerprint: fp1 }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,6 +72,49 @@ pub fn session_path() -> PathBuf {
     config_dir().join("session.conf")
 }
 
+/// Creates a directory for private config files with owner-only permissions on Unix.
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes or appends sensitive config data, enforcing owner-only permissions on Unix
+/// (both for newly created files and for pre-existing files with looser modes).
+pub(crate) fn write_private_file(
+    path: &std::path::Path,
+    contents: &[u8],
+    append: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true).write(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)
+}
+
 /// Serializable snapshot of the user's saved hosts and folders.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceData {
@@ -294,9 +337,6 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
 /// Persists hosts and folders to `workspace.conf`.
 pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
     let path = workspace_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
     let mut out = String::new();
     out.push_str(WORKSPACE_HEADER);
     out.push('\n');
@@ -361,7 +401,8 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
     }
     out.push_str(&format!("next_host\t{}\n", data.next_host_id));
     out.push_str(&format!("next_folder\t{}\n", data.next_folder_id));
-    std::fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))
+    write_private_file(&path, out.as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Serialized open-tab entry for session restore.
@@ -414,10 +455,7 @@ pub fn encode_session(data: &SessionData) -> String {
 
 pub fn save_session(data: &SessionData) -> Result<(), String> {
     let path = session_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&path, encode_session(data))
+    write_private_file(&path, encode_session(data).as_bytes(), false)
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
@@ -511,9 +549,6 @@ pub fn export_workspace_json(
     include_secrets: bool,
 ) -> Result<PathBuf, String> {
     let path = config_dir().join("workspace-export.json");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
     let mut out = String::from("{\n  \"version\": 1,\n");
     out.push_str(&format!(
         "  \"exported_secrets\": {},\n",
@@ -592,7 +627,8 @@ pub fn export_workspace_json(
         out.push_str(&format!("    {{{}}}{}\n", fields.join(", "), comma));
     }
     out.push_str("  ]\n}\n");
-    std::fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_private_file(&path, out.as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
