@@ -132,7 +132,7 @@ cargo build --release --offline
 
 ### Windows 发行包与 CI
 
-`.github/workflows/ci.yml` 在推送 `develop`/`main`、`v*` 标签、PR 与手动触发时执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 离线单元测试/无头 UI 测试，以及 Linux 隔离 sshd 端到端测试（`scripts/with-test-sshd.sh`）。
+`.github/workflows/ci.yml` 在推送 `develop`/`main`、`v*` 标签、PR 与手动触发时执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、Windows 离线单元测试/无头 UI 测试，以及 Linux Debian sshd 容器 + 宿主 Rust 测试的真实端到端验证（`scripts/sshd.Dockerfile` + `scripts/with-test-sshd.sh`）。
 
 `build-windows` 作业通过 `cargo build --release --locked` 生成便携发行包 `zzzterm-<version>-windows-x86_64.zip`（含 `zzzterm.exe`、`README.md`、`LICENSE`）与 `.sha256` 校验文件，并作为 workflow artifact 上传；推送 `v*` 标签时自动发布到 GitHub Release。
 
@@ -190,16 +190,17 @@ cargo build --release --offline
 
 ### 运行全量测试
 
-`tests/` 中的 `ssh_e2e`、`sftp_e2e`、`zmodem_e2e`、`interactive_auth_e2e`、`context_menu_resize_e2e` 需要连接真实 `sshd`（默认 `127.0.0.1:12222`）与 `/usr/bin/lrzsz-*`。项目提供了自动脚本：
+`tests/` 中的 `ssh_e2e`、`sftp_e2e`、`zmodem_e2e`、`interactive_auth_e2e`、`context_menu_resize_e2e` 需要连接真实 `sshd`（默认 `127.0.0.1:12222`）与 `lrzsz`（自动适配 Debian 的 `sz`/`rz` 或 Arch 的 `lrzsz-sz`/`lrzsz-rz`）。**仅支持通过 docker/podman 容器运行 sshd、在宿主运行 Rust 测试**（CI 也采用此方式，无需 `unshare` 权限，并可复用 Cargo 缓存）：
 
 ```bash
-./scripts/with-test-sshd.sh cargo test --release --offline
+# docker 或 podman 均可；with-test-sshd.sh 会自动探测可用的容器引擎，
+# 镜像不存在时自动构建
+ZZZTERM_TEST_SSH_DOCKER=1 ./scripts/with-test-sshd.sh cargo test --locked
 ```
 
-`scripts/with-test-sshd.sh` 会在用户 + 挂载命名空间内挂载独立 `devpts`、绑定自定义 `passwd`/`group`/`shadow`（默认测试密码 `zzzterm-test-pw`）并启动测试专用 `sshd`，测试结束自动退出清理。前置要求：
-- 系统已安装 OpenSSH server（`sshd`）、`ssh-keygen`、`openssl`、`python3` 与 `lrzsz`（`sz`/`rz`）。
-- 当前环境允许 `unshare` 创建 user/mount namespace（无沙箱限制的本机 Linux 可直接运行）。
-- 若本机 `12222` 端口已有可连接的测试 `sshd`，脚本会直接复用。
+`scripts/sshd.Dockerfile` 是基于 `debian:bookworm-slim` 的轻量镜像，只装 `openssh-server`、`lrzsz`、`openssl`、`procps`（不含 Rust 工具链），为容器 `root` 设置测试密码 `zzzterm-test-pw` 并提供自生成 root 属主主机密钥；`scripts/with-test-sshd.sh` 把宿主生成的公钥 `authorized_keys` 只读挂载进容器，把 SFTP/ZMODEM 测试夹具根目录 `/tmp/zzzterm-sftp-e2e`、`/tmp/zzzterm-zm-e2e` 读写挂载进容器（测试以进程 PID 建子目录避免并行冲突），把容器 `12222` 映射到宿主 `127.0.0.1:12222`，导出 `ZZZTERM_TEST_SSH_*` 后执行测试命令，结束自动停掉容器。可用 `ZZZTERM_TEST_SSH_IMAGE` 覆盖镜像名；若本机只有 `podman`，脚本会自动使用 `podman` 启动容器，无需安装 `docker`。
+
+所有测试共用 `tests/common/mod.rs` 中的驱动与隔离辅助：自动隔离每个测试进程的配置目录与 `known_hosts`（防止宿主已有主机密钥记录导致误拒），并统一解析 `ZZZTERM_TEST_SSH_HOST`/`PORT`/`USER`/`PASSWORD`/`KEY`/`ENCRYPTED_KEY` 等环境变量。
 
 其中 `mfa_jump_e2e.rs` 和 `ui_headless.rs` 使用内存 `russh::server` 或无头离线 Tab，不依赖外部 `sshd`，可单独直接运行；`usability_headless.rs` 覆盖持久化、文件夹弹窗、滚轮/搜索/鼠标选区与剪贴板复制（在 Windows 与 Linux 上均可运行）：
 
@@ -231,7 +232,6 @@ cargo run --release --example grid_bench
 - **触发器管理界面**：触发器引擎与单元测试已内置，但设置/管理 UI 与持久化尚未提供。
 - **键位与编码**：快捷键页面为只读；终端文本按 UTF-8 处理，`encoding` 设置仅保存偏好。
 - **凭据存储**：工作区中的密码与私钥口令目前以明文保存（Unix 下目录/文件权限收紧为 `0700`/`0600`，Windows 下依赖用户目录 ACL；JSON 导出默认脱敏）；系统密钥链/加密存储计划在后续版本提供。
-- **e2e 环境**：依赖 Linux 隔离 `sshd` 与 `lrzsz` 的端到端测试请在 Linux 环境运行 `./scripts/with-test-sshd.sh cargo test --offline`。
 
 ## 许可证
 

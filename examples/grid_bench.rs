@@ -77,7 +77,7 @@ fn build_row(mode: Mode, row_idx: usize, tick: usize) -> Rc<GridRow> {
         }
     }
 
-    if row_idx % 3 == 0 {
+    if row_idx.is_multiple_of(3) {
         row = row.fill(
             0,
             10,

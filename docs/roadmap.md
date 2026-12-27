@@ -138,7 +138,7 @@
 - **Rune 网格限制**：`El::grid` 当前只提供块状 caret，光标形状偏好仅保存；若需线/下划线光标要在上层叠加绘制或等待 Rune 能力。
 - **拖拽命中语义**：`on_drag` 只接收按下目标自身的处理器，父容器无法自动接管从子元素开始的拖拽；本轮在 grid 自身挂载拖拽处理器解决，后续其它可拖拽子元素需注意同一规则。
 - **`model.rs` 拆分已完成**：现分为 `src/model/{mod,hosts,terminal,sftp,settings,form,dialogs,app}.rs`；`app.rs` 仍包含 `AppState` 迁移与测试（~3.8k 行），后续新增功能应直接落到对应子模块/新子模块，避免回流成单体。
-- **Linux 端到端验证**：Windows 环境无法运行依赖隔离 sshd/lrzsz 的 e2e 测试；Linux CI 通过 `./scripts/with-test-sshd.sh cargo test --locked` 覆盖全部测试目标（含真实 sshd/lrzsz 的 e2e），Windows CI 运行 lib + mfa_jump + 无头 UI 测试。
+- **Linux 端到端验证**：Windows 环境无法运行依赖真实 sshd/lrzsz 的 e2e 测试；Linux CI 使用 `scripts/sshd.Dockerfile` 构建轻量 Debian sshd 容器（不含 Rust 工具链），宿主侧设置 `ZZZTERM_TEST_SSH_DOCKER=1` 后运行 `./scripts/with-test-sshd.sh cargo test --locked` 覆盖全部测试目标（避免 GH runner 禁止 `unshare` 的问题，并复用 `rust-cache`），Windows CI 运行 lib + mfa_jump + 无头 UI 测试。
 - **敏感信息存储**：工作区、会话文件与设置当前以明文保存在用户配置目录；Unix 下配置目录与凭据/known_hosts 文件权限收紧为 `0700`/`0600`，Windows 下依赖用户目录 ACL；JSON 导出默认脱敏，后续考虑系统密钥链/加密存储。
 
 ---

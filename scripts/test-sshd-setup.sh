@@ -30,6 +30,7 @@ PidFile $DIR/sshd.pid
 AuthorizedKeysFile $DIR/authorized_keys
 StrictModes no
 UsePAM no
+PermitRootLogin yes
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no

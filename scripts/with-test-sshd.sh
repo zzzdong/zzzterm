@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 # Starts a real OpenSSH sshd (with working devpts PTYs and SFTP subsystem) on 127.0.0.1:$PORT
-# and runs the given command in the normal environment (shared loopback).
+# inside a docker/podman container built from scripts/sshd.Dockerfile, then runs the
+# given command in the normal environment.
 #
-# Why a user+mount namespace: in this container a tmpfs over /dev hides /dev/pts and
-# /dev/ptmx, so openpty() fails with ENOENT. Mounting a fresh devpts inside an unprivileged
-# user+mount namespace gives sshd real kernel PTYs without touching host /dev or root.
+# Only docker/podman container mode is supported (no root-host sshd, no unshare
+# namespaces). The container runs as root; the e2e tests therefore default to user
+# `root`, which is the only account inside the image.
+#
+# Usage:
+#   docker build -f scripts/sshd.Dockerfile -t zzzterm-test-sshd:latest .
+#   ZZZTERM_TEST_SSH_DOCKER=1 ./scripts/with-test-sshd.sh cargo test --locked
+#
+# The script auto-detects `docker` (preferred) or `podman`. `ZZZTERM_TEST_SSH_IMAGE`
+# overrides the image name; if the image is not present locally it is built from
+# scripts/sshd.Dockerfile. Public authorized_keys is mounted read-only, and the SFTP
+# / ZMODEM fixture roots are bind-mounted read-write so host-side test binaries and
+# the container sshd share the same paths.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,36 +25,56 @@ DIR=/tmp/zzzterm-sshd
 
 "$ROOT_DIR/scripts/test-sshd-setup.sh" >/dev/null
 
-# If sshd is already reachable on the target port, just run the command directly.
-if python3 -c "import socket,sys; s=socket.socket(); sys.exit(0 if s.connect_ex(('127.0.0.1',$PORT))==0 else 1)" 2>/dev/null; then
-    exec "$@"
+# Detect an available container engine (docker preferred, podman accepted).
+if command -v docker >/dev/null 2>&1; then
+    CONTAINER_ENGINE=docker
+elif command -v podman >/dev/null 2>&1; then
+    CONTAINER_ENGINE=podman
+else
+    echo "neither docker nor podman is installed; install one to run container e2e tests" >&2
+    exit 1
 fi
 
-UNSHARE_SCRIPT=$(cat <<'EOF'
-set -e
-mount --make-rprivate /
-mkdir -p /dev/pts
-mount -t devpts -o rw,nosuid,noexec,mode=666,ptmxmode=0666 devpts /dev/pts
-ln -sf /dev/pts/ptmx /dev/ptmx
-mount --bind /tmp/zzzterm-sshd/empty.sshd /usr/share/empty.sshd
-mount --bind /tmp/zzzterm-sshd/passwd /etc/passwd
-mount --bind /tmp/zzzterm-sshd/group /etc/group
-mount --bind /tmp/zzzterm-sshd/shadow /etc/shadow
-mount -t tmpfs tmpfs /run
-mkdir -p /run/sshd
-chmod 755 /run/sshd
-exec env LD_PRELOAD=/tmp/zzzterm-sshd/shim.so \
-    /usr/sbin/sshd -D -f /tmp/zzzterm-sshd/sshd_config -p "$PORT" -E /tmp/zzzterm-sshd/ns-sshd.log
-EOF
-)
+if [ "${ZZZTERM_TEST_SSH_DOCKER:-0}" != "1" ]; then
+    echo "set ZZZTERM_TEST_SSH_DOCKER=1 to run e2e tests against a docker/podman sshd container" >&2
+    exit 1
+fi
 
-unshare -rm bash -c "$UNSHARE_SCRIPT" &
-NS_PID=$!
+IMAGE="${ZZZTERM_TEST_SSH_IMAGE:-zzzterm-test-sshd:latest}"
+
+# Build the image locally if it is not already available (`image inspect` works on both
+# docker and podman; `image exists` is podman-only).
+if ! "$CONTAINER_ENGINE" image inspect "$IMAGE" >/dev/null 2>&1; then
+    "$CONTAINER_ENGINE" build -f "$ROOT_DIR/scripts/sshd.Dockerfile" -t "$IMAGE" "$ROOT_DIR" >/dev/null
+fi
+
+CONTAINER="zzzterm-test-sshd-$$"
+# Mount only public authorized_keys read-only; sshd generates its own root-owned
+# host key in the image and is published on host loopback only.
+# Fixture directories populated by the host test binaries (sftp/zmodem e2e) are
+# bind-mounted read-write into the container so the remote sshd sees them and
+# uploads/downloads are visible on both sides.
+FIXTURE_DIRS="${ZZZTERM_TEST_SSH_FIXTURE_DIRS:-/tmp/zzzterm-sftp-e2e /tmp/zzzterm-zm-e2e}"
+MOUNT_ARGS=()
+for d in $FIXTURE_DIRS; do
+    mkdir -p "$d"
+    MOUNT_ARGS+=(-v "$d:$d:rw")
+done
+"$CONTAINER_ENGINE" run -d --rm --name "$CONTAINER" \
+    -p "127.0.0.1:$PORT:12222" \
+    -v "$DIR/authorized_keys:/tmp/zzzterm-sshd/authorized_keys:ro" \
+    "${MOUNT_ARGS[@]}" \
+    "$IMAGE" >/dev/null
 cleanup() {
-    kill "$NS_PID" 2>/dev/null || true
-    wait "$NS_PID" 2>/dev/null || true
+    "$CONTAINER_ENGINE" stop "$CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
+
+export ZZZTERM_TEST_SSH_HOST=127.0.0.1
+export ZZZTERM_TEST_SSH_PORT="$PORT"
+export ZZZTERM_TEST_SSH_USER=root
+export ZZZTERM_TEST_SSH_PASSWORD="${ZZZTERM_TEST_SSH_PASSWORD:-zzzterm-test-pw}"
+export ZZZTERM_TEST_SSH_KEY="$DIR/client_key"
 
 python3 -c "
 import socket, time, sys
@@ -58,7 +89,7 @@ for _ in range(60):
         time.sleep(0.1)
     finally:
         s.close()
-sys.exit('sshd failed to listen on 127.0.0.1:' + str(port))
+sys.exit('sshd failed to listen on 127.0.0.1:' + str(port) + ' (see container logs)')
 "
 
 "$@"

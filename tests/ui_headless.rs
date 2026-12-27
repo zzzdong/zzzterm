@@ -3,71 +3,14 @@
 //! under `target/ui-verification/` and asserts structure, geometry and behavior.
 
 use anomaly_rune_ui::{ConfirmState, DensityProfile};
-use rune::{Key, KeyEvent, Mods, TextEdit};
-use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{AppState, AuthMethod, Section, SettingsState, TestStatus};
+use rune::TextEdit;
+use zzzterm::model::{AuthMethod, Section, TestStatus};
 use zzzterm::theme::ThemeMode;
 use zzzterm::ui;
 
-fn out_dir() -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ui-verification");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+mod common;
 
-fn isolate_config(test_name: &str) {
-    let dir = out_dir().join(format!("test-config-{test_name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    SettingsState::set_config_dir_override(Some(dir));
-}
-
-fn snap<S: 'static>(rt: &mut rune::Runtime<S>, name: &str) {
-    let dir = out_dir();
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    render_cpu_png(rt, (1280, 800), dir.join(format!("{name}.png"))).unwrap();
-    let lines = element_tree_lines(rt);
-    std::fs::write(dir.join(format!("{name}.txt")), lines.join("\n")).unwrap();
-}
-
-fn rect_of<S: 'static>(rt: &rune::Runtime<S>, key: &str) -> [f32; 4] {
-    let e = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .unwrap_or_else(|| panic!("element with key {key} not found"));
-    e.rect
-}
-
-fn ctrl_cmd(c: char) -> KeyEvent {
-    KeyEvent {
-        key: Key::Command(c),
-        mods: Mods {
-            cmd: true,
-            ctrl: cfg!(not(target_os = "macos")),
-            ..Mods::default()
-        },
-    }
-}
-
-fn press(rt: &mut rune::Runtime<AppState>, ev: KeyEvent) {
-    rt.key(ev);
-    rt.frame(1.0 / 60.0);
-}
-
-fn type_str(rt: &mut rune::Runtime<AppState>, text: &str) {
-    for ch in text.chars() {
-        press(
-            rt,
-            KeyEvent {
-                key: Key::Text(ch.to_string()),
-                mods: Mods::default(),
-            },
-        );
-    }
-}
+use common::{ctrl_cmd, isolate_config, press_event as press, rect_of, snap, type_str};
 
 #[test]
 fn step1_main_window_skeleton_headless() {

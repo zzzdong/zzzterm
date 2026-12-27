@@ -47,17 +47,17 @@ jobs:
           if-no-files-found: ignore
 
   test-linux:
-    name: Linux e2e tests (isolated sshd)
+    name: Linux e2e tests (Debian sshd container)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential openssh-server lrzsz openssl python3
-      - name: Full test suite with isolated sshd
+      - name: Build lightweight Debian sshd image
+        run: docker build -f scripts/sshd.Dockerfile -t zzzterm-test-sshd:latest .
+      - name: Full test suite against container sshd
+        env:
+          ZZZTERM_TEST_SSH_DOCKER: "1"
         run: ./scripts/with-test-sshd.sh cargo test --locked
       - name: Upload UI verification artifacts
         if: always()

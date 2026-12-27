@@ -12,31 +12,30 @@
 //!    through the tunnel into `El::grid`.
 //! 4. Unit-level `parse_jump_spec` + NewConnectionWindow advanced fields (`field-jump`).
 
+mod common;
+
 use std::borrow::Cow;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rune::{Key, KeyEvent, Mods};
 use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Response, Server, Session};
 use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
 use zzzterm::model::{
-    AppState, AuthMethod, ConnectionStatus, HostStatus, JumpHostConfig, SettingsState,
-    parse_jump_spec,
+    AppState, AuthMethod, ConnectionStatus, HostStatus, JumpHostConfig, parse_jump_spec,
 };
 use zzzterm::ui;
 
+use common::{
+    frame_tick, isolate_config, out_dir, screen_text, type_line_in_terminal as type_line,
+    type_text as type_str, wait_until,
+};
+
 const OTP_CODE: &str = "654321";
 const ACCT_PW: &str = "acct-pw";
-
-fn out_dir() -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ui-verification");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn ms(kinds: &[MethodKind]) -> MethodSet {
     MethodSet::from(kinds)
@@ -507,61 +506,10 @@ async fn futures_join_all(tasks: Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
-fn press(rt: &mut rune::Runtime<AppState>, key: Key) {
-    rt.key(KeyEvent {
-        key,
-        mods: Mods::default(),
-    });
-    rt.frame(1.0 / 60.0);
-}
-
-fn type_str(rt: &mut rune::Runtime<AppState>, text: &str) {
-    for ch in text.chars() {
-        press(rt, Key::Text(ch.to_string()));
-    }
-}
-
-fn frame_tick(rt: &mut rune::Runtime<AppState>) {
-    rt.frame(0.03);
-    std::thread::sleep(Duration::from_millis(12));
-}
-
-fn screen_text(rt: &rune::Runtime<AppState>) -> String {
-    rt.state
-        .active_tab()
-        .map(|t| t.term.text_lines.join("\n"))
-        .unwrap_or_default()
-}
-
-fn wait_until(
-    rt: &mut rune::Runtime<AppState>,
-    timeout: Duration,
-    label: &str,
-    cond: impl Fn(&AppState) -> bool,
-) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        frame_tick(rt);
-        if cond(&rt.state) {
-            return;
-        }
-    }
-    panic!("timeout waiting for {label}\nscreen:\n{}", screen_text(rt));
-}
-
-fn type_line(rt: &mut rune::Runtime<AppState>, text: &str) {
-    rt.click("terminal-surface");
-    rt.frame(1.0 / 60.0);
-    type_str(rt, text);
-    press(rt, Key::Enter);
-}
-
 #[test]
 fn mfa_otp_and_jumpserver_interactive_auth() {
     let servers = spawn_test_servers();
-    let cfg_dir = out_dir().join("test-config-mfa-e2e");
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-    SettingsState::set_config_dir_override(Some(cfg_dir));
+    isolate_config("mfa-e2e");
 
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
@@ -755,9 +703,7 @@ fn mfa_otp_and_jumpserver_interactive_auth() {
 #[test]
 fn proxyjump_interactive_bastion_password_then_target_password_and_otp() {
     let servers = spawn_test_servers();
-    let cfg_dir = out_dir().join("test-config-jump-e2e");
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-    SettingsState::set_config_dir_override(Some(cfg_dir));
+    isolate_config("jump-e2e");
 
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
@@ -942,8 +888,7 @@ fn jump_spec_parser_and_new_connection_form_fields() {
 
 #[test]
 fn new_connection_window_renders_jump_fields_and_validates_spec() {
-    let cfg_dir = out_dir().join("test-config-jump-ui");
-    SettingsState::set_config_dir_override(Some(cfg_dir));
+    isolate_config("jump-ui");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {

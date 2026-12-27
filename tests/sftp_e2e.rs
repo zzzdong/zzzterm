@@ -2,139 +2,36 @@
 //! independent `sftp` subsystem channel on the same russh session, real `russh-sftp` listing,
 //! navigation, upload, download, per-item cancellation, and non-blocking terminal shell.
 
-use std::time::{Duration, Instant};
+mod common;
 
-use rune::{Key, KeyEvent, Mods};
-use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{AppState, ConnectionStatus, SettingsState, TransferStatus, sftp_breadcrumbs};
-use zzzterm::ui;
+use std::time::Duration;
 
-const BASE_DIR: &str = "/tmp/zzzterm-sftp-e2e";
+use zzzterm::model::{ConnectionStatus, TransferStatus, sftp_breadcrumbs};
 
-fn out_dir() -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ui-verification");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn press(rt: &mut rune::Runtime<AppState>, key: Key) {
-    rt.key(KeyEvent {
-        key,
-        mods: Mods::default(),
-    });
-    rt.frame(1.0 / 60.0);
-}
-
-fn type_str(rt: &mut rune::Runtime<AppState>, text: &str) {
-    for ch in text.chars() {
-        press(rt, Key::Text(ch.to_string()));
-    }
-}
-
-fn frame_tick(rt: &mut rune::Runtime<AppState>) {
-    rt.frame(0.03);
-    std::thread::sleep(Duration::from_millis(15));
-}
-
-fn wait_until(
-    rt: &mut rune::Runtime<AppState>,
-    timeout: Duration,
-    label: &str,
-    cond: impl Fn(&AppState) -> bool,
-) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        frame_tick(rt);
-        if cond(&rt.state) {
-            return;
-        }
-    }
-    let screen = rt
-        .state
-        .active_tab()
-        .map(|t| t.term.text_lines.join("\n"))
-        .unwrap_or_default();
-    panic!(
-        "timeout waiting for {label}\ncwd={:?} error={:?} transfers={:?}\nscreen:\n{screen}",
-        rt.state.active_tab().map(|t| &t.sftp.cwd),
-        rt.state.active_tab().and_then(|t| t.sftp.error.clone()),
-        rt.state
-            .main
-            .transfers
-            .iter()
-            .map(|t| (&t.name, &t.status, t.progress))
-            .collect::<Vec<_>>()
-    );
-}
-
-fn file_index(rt: &rune::Runtime<AppState>, name: &str) -> usize {
-    rt.state
-        .active_tab()
-        .unwrap()
-        .sftp
-        .files
-        .iter()
-        .position(|f| f.name == name)
-        .unwrap_or_else(|| panic!("entry {name} not found in SFTP listing"))
-}
-
-fn write_pattern_file(path: &std::path::Path, bytes: usize) {
-    use std::io::Write;
-    let mut f = std::fs::File::create(path).unwrap();
-    let block = vec![0x5au8; 1024 * 1024];
-    let mut written = 0;
-    while written < bytes {
-        let n = (bytes - written).min(block.len());
-        f.write_all(&block[..n]).unwrap();
-        written += n;
-    }
-    f.flush().unwrap();
-}
+use common::{
+    SshdEnv, fixture_root, press, pump_frames, snap, sparse_file, type_text, wait_until,
+    write_pattern_file,
+};
 
 #[test]
 fn phase2_real_sftp_browse_upload_download_cancel() {
-    let host = std::env::var("ZZZTERM_TEST_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("ZZZTERM_TEST_SSH_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(12222);
-    let user = std::env::var("ZZZTERM_TEST_SSH_USER")
-        .unwrap_or_else(|_| std::env::var("USER").unwrap_or_else(|_| "alex".into()));
-    let key = std::env::var("ZZZTERM_TEST_SSH_KEY")
-        .unwrap_or_else(|_| "/tmp/zzzterm-sshd/client_key".into());
+    let env = SshdEnv::load();
+    env.require_reachable();
 
-    if !std::path::Path::new(&key).exists()
-        || std::net::TcpStream::connect((host.as_str(), port)).is_err()
-    {
-        panic!("test sshd not reachable; run via scripts/with-test-sshd.sh");
-    }
+    // Prepare remote and local test fixtures (container bind-mounts the suite root).
+    let base = fixture_root("sftp");
+    let remote_root = base.join("remote_root");
+    std::fs::create_dir_all(remote_root.join("docs")).unwrap();
+    std::fs::write(remote_root.join("docs/guide.txt"), b"sftp guide body").unwrap();
+    std::fs::write(remote_root.join("alpha.txt"), b"alpha-content-123").unwrap();
+    let upload_local = base.join("upload_me.txt");
+    write_pattern_file(&upload_local, 256 * 1024);
+    let local_dl_dir = common::reset_dir(common::out_dir().join("sftp-downloads"));
 
-    // Prepare remote and local test fixtures (remote runs on this host).
-    let _ = std::fs::remove_dir_all(BASE_DIR);
-    let remote_root = format!("{BASE_DIR}/remote_root");
-    std::fs::create_dir_all(format!("{remote_root}/docs")).unwrap();
-    std::fs::write(format!("{remote_root}/docs/guide.txt"), b"sftp guide body").unwrap();
-    std::fs::write(format!("{remote_root}/alpha.txt"), b"alpha-content-123").unwrap();
-    write_pattern_file(
-        std::path::Path::new(&format!("{BASE_DIR}/upload_me.txt")),
-        256 * 1024,
-    );
-    let local_dl_dir = out_dir().join("sftp-downloads");
-    let _ = std::fs::remove_dir_all(&local_dl_dir);
-    std::fs::create_dir_all(&local_dl_dir).unwrap();
-
-    let cfg_dir = out_dir().join("test-config-sftp-e2e");
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-    SettingsState::set_config_dir_override(Some(cfg_dir));
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
-    rt.frame(1.0 / 60.0);
-
+    let mut rt = env.runtime("sftp-e2e");
     rt.update(|s, _| {
-        let h = s.main.hosts.iter_mut().find(|h| h.id == 3).unwrap();
-        h.host = host;
-        h.port = port;
-        h.username = user;
-        h.key_path = key;
+        env.configure_host_entry(s, 3);
+        s.main.sftp.download_dir = local_dl_dir.to_string_lossy().into_owned();
         s.connect_host(3);
         s.main.sftp.open = true;
     });
@@ -153,6 +50,7 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         },
     );
 
+    let remote_root = remote_root.to_string_lossy().into_owned();
     // Navigate directly to fixture remote_root, then click into `docs/` via its file row.
     rt.update(|s, _| s.sftp_go_to(remote_root.clone()));
     wait_until(&mut rt, Duration::from_secs(5), "cwd == remote_root", |s| {
@@ -208,10 +106,10 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
     );
 
     // Upload via real UI input + toolbar 上传 button.
-    let upload_local = format!("{BASE_DIR}/upload_me.txt");
+    let upload_local = upload_local.to_string_lossy().into_owned();
     rt.click("sftp-upload-path");
     rt.frame(1.0 / 60.0);
-    type_str(&mut rt, &upload_local);
+    type_text(&mut rt, &upload_local);
     rt.click("sftp-upload");
     wait_until(
         &mut rt,
@@ -223,9 +121,8 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
             })
         },
     );
-    let uploaded_bytes = std::fs::read(format!("{remote_root}/upload_me.txt")).unwrap();
     assert_eq!(
-        uploaded_bytes,
+        std::fs::read(format!("{remote_root}/upload_me.txt")).unwrap(),
         std::fs::read(&upload_local).unwrap(),
         "uploaded remote file must byte-match local file"
     );
@@ -250,8 +147,7 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         rt.state.active_tab().unwrap().sftp.selected,
         vec![alpha_idx]
     );
-    let dl_dir_str = local_dl_dir.to_string_lossy().to_string();
-    rt.update(|s, _| s.main.sftp.download_dir = dl_dir_str);
+    rt.update(|s, _| s.main.sftp.download_dir = local_dl_dir.to_string_lossy().into_owned());
     rt.click("sftp-download");
     wait_until(
         &mut rt,
@@ -269,41 +165,44 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         b"alpha-content-123"
     );
 
-    // Per-item cancellation: start a 128MB sparse-file upload; verify previous items are kept
-    // and only this one transitions to Cancelled via its own × button.
-    let big_path = format!("{BASE_DIR}/big_upload.bin");
-    let big_file = std::fs::File::create(&big_path).unwrap();
-    big_file.set_len(128 * 1024 * 1024).unwrap();
-    drop(big_file);
+    // Per-item cancellation: start a large sparse-file upload and click its × button while
+    // it is still Running. Retry with a larger file if loopback finishes before the click.
+    let big_path = base.join("big_upload.bin");
     let items_before = rt.state.main.transfers.len();
-    rt.update(|s, _| s.sftp_upload_local(std::path::PathBuf::from(big_path.clone())));
-    assert_eq!(rt.state.main.transfers.len(), items_before + 1);
-    let big_id = rt
-        .state
-        .main
-        .transfers
-        .iter()
-        .find(|t| t.name == "big_upload.bin")
-        .unwrap()
-        .id;
-
-    // While big upload is active, verify terminal shell still responds (independent read loops).
-    rt.click("terminal-surface");
-    rt.frame(1.0 / 60.0);
-    for ch in "echo during_sftp".chars() {
-        press(&mut rt, Key::Text(ch.to_string()));
-    }
-    press(&mut rt, Key::Enter);
-
-    // Cancel big upload through its UI × button as soon as it exists in element tree.
-    for _ in 0..20 {
-        frame_tick(&mut rt);
-        if rt.find(&format!("transfer-cancel-{big_id}")).is_some() {
-            break;
+    let mut big_size = 512 * 1024 * 1024u64;
+    let big_id = loop {
+        sparse_file(&big_path, big_size);
+        rt.update(|s, _| s.sftp_upload_local(big_path.clone()));
+        assert_eq!(rt.state.main.transfers.len(), items_before + 1);
+        let id = rt.state.main.transfers.last().unwrap().id;
+        rt.frame(1.0 / 60.0);
+        if rt
+            .state
+            .main
+            .transfers
+            .iter()
+            .any(|t| t.id == id && t.status == TransferStatus::Running)
+            && rt.find(&format!("transfer-cancel-{id}")).is_some()
+        {
+            break id;
         }
-    }
+        rt.update(|s, _| s.cancel_transfer(id));
+        big_size *= 4;
+        assert!(
+            big_size <= 32 * 1024 * 1024 * 1024,
+            "could not catch an in-flight SFTP upload to test cancellation"
+        );
+    };
+
+    // Cancel big upload through its UI × button right away, before it can finish.
     rt.click(&format!("transfer-cancel-{big_id}"));
     rt.frame(1.0 / 60.0);
+
+    // While cancellation is in flight, verify terminal shell still responds (independent read loops).
+    rt.click("terminal-surface");
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "echo during_sftp");
+    press(&mut rt, rune::Key::Enter);
 
     wait_until(
         &mut rt,
@@ -326,21 +225,16 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         },
     );
 
-    // Clean up big local fixture so tests do not leave 256MB behind.
+    // Clean up big local fixture so tests do not leave large sparse files behind.
     let _ = std::fs::remove_file(&big_path);
 
     rt.update(|s, _| {
         s.main.sftp.upload_edit.text.clear();
         s.terminal_focused = true;
     });
-    for _ in 0..6 {
-        frame_tick(&mut rt);
-    }
+    pump_frames(&mut rt, 6);
 
-    let dir = out_dir();
-    render_cpu_png(&mut rt, (1280, 800), dir.join("phase2_sftp_panel.png")).unwrap();
-    let tree = element_tree_lines(&rt);
-    std::fs::write(dir.join("phase2_sftp_panel.txt"), tree.join("\n")).unwrap();
+    snap(&mut rt, "phase2_sftp_panel");
 
     for key in [
         "sftp-panel",
@@ -349,10 +243,7 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         "transfer-queue",
         "terminal-grid",
     ] {
-        assert!(
-            rt.elements().iter().any(|e| e.key.as_deref() == Some(key)),
-            "missing element {key}"
-        );
+        assert!(common::has_element(&rt, key), "missing element {key}");
     }
     assert!(
         rt.state
@@ -371,4 +262,15 @@ fn phase2_real_sftp_browse_upload_download_cancel() {
         !std::path::Path::new(&format!("{remote_root}/big_upload.bin")).exists(),
         "cancelled partial remote upload should be removed"
     );
+}
+
+fn file_index(rt: &rune::Runtime<zzzterm::model::AppState>, name: &str) -> usize {
+    rt.state
+        .active_tab()
+        .unwrap()
+        .sftp
+        .files
+        .iter()
+        .position(|f| f.name == name)
+        .unwrap_or_else(|| panic!("entry {name} not found in SFTP listing"))
 }

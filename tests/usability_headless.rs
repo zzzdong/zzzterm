@@ -4,50 +4,16 @@
 
 use rune::{Key, KeyEvent, Mods, TextEdit, WheelEvent};
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{AppState, ConfirmAction, ConfirmDialog, ConnectionStatus, SettingsState};
+use zzzterm::model::{ConfirmAction, ConfirmDialog, ConnectionStatus};
 use zzzterm::ui;
 
-fn isolate_config(test_name: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/ui-verification")
-        .join(format!("test-config-usability-{test_name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    SettingsState::set_config_dir_override(Some(dir.clone()));
-    dir
-}
+mod common;
 
-fn ctrl_cmd(c: char) -> KeyEvent {
-    KeyEvent {
-        key: Key::Command(c),
-        mods: Mods {
-            cmd: true,
-            ctrl: cfg!(not(target_os = "macos")),
-            ..Mods::default()
-        },
-    }
-}
-
-fn press(rt: &mut rune::Runtime<AppState>, ev: KeyEvent) {
-    rt.key(ev);
-    rt.frame(1.0 / 60.0);
-}
-
-fn type_str(rt: &mut rune::Runtime<AppState>, text: &str) {
-    for ch in text.chars() {
-        press(
-            rt,
-            KeyEvent {
-                key: Key::Text(ch.to_string()),
-                mods: Mods::default(),
-            },
-        );
-    }
-}
+use common::{ctrl_cmd, isolate_config, press_event as press, type_str};
 
 #[test]
 fn quick_connect_input_opens_ephemeral_tab() {
-    isolate_config("quick-connect");
+    isolate_config("usability-quick-connect");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.click("quick-connect-input");
@@ -79,7 +45,7 @@ fn quick_connect_input_opens_ephemeral_tab() {
 
 #[test]
 fn reconnect_banner_and_confirm_modal_ui() {
-    isolate_config("reconnect-confirm");
+    isolate_config("usability-reconnect-confirm");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
@@ -132,7 +98,7 @@ fn reconnect_banner_and_confirm_modal_ui() {
 
 #[test]
 fn scrollbar_is_visible_and_click_jumps_to_top() {
-    let dir = isolate_config("scrollbar");
+    let dir = isolate_config("usability-scrollbar");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
@@ -172,7 +138,7 @@ fn scrollbar_is_visible_and_click_jumps_to_top() {
 
 #[test]
 fn settings_sections_expose_p1_options() {
-    isolate_config("settings-p1");
+    isolate_config("usability-settings-p1");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.click("top-menu-trigger-0");
@@ -215,7 +181,7 @@ fn settings_sections_expose_p1_options() {
 
 #[test]
 fn folder_prompt_creates_folder_and_persists() {
-    let dir = isolate_config("folder-prompt");
+    let dir = isolate_config("usability-folder-prompt");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
 
@@ -270,7 +236,7 @@ fn folder_prompt_creates_folder_and_persists() {
 
 #[test]
 fn mouse_drag_selects_text_and_ctrl_shift_c_copies() {
-    isolate_config("mouse-select");
+    isolate_config("usability-mouse-select");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
@@ -334,7 +300,7 @@ fn mouse_drag_selects_text_and_ctrl_shift_c_copies() {
 
 #[test]
 fn wheel_scrolls_scrollback_and_search_overlay_jumps() {
-    let dir = isolate_config("wheel-search");
+    let dir = isolate_config("usability-wheel-search");
     let mut rt = ui::build_headless_runtime((1280.0, 800.0));
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {

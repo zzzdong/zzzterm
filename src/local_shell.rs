@@ -117,7 +117,7 @@ impl LocalShell {
         output_tx: UnboundedSender<Vec<u8>>,
         output_rx: UnboundedReceiver<Vec<u8>>,
     ) -> Result<Self, String> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|| "sh".to_string());
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
         let mut cmd = Command::new(&shell);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

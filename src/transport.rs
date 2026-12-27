@@ -1158,10 +1158,8 @@ async fn authenticate_terminal_on(
                 emit_auth_text(event_tx, "Permission denied (publickey).\r\n", wake_cb);
             }
         }
-        SshAuth::Agent => {
-            if auth_agent(handle, &target.username).await.unwrap_or(false) {
-                return Ok(());
-            }
+        SshAuth::Agent if auth_agent(handle, &target.username).await.unwrap_or(false) => {
+            return Ok(());
         }
         _ => {}
     }
