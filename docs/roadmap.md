@@ -48,10 +48,10 @@
 - 配置持久化到 `~/.config/zzzterm/settings.conf`。
 
 ### 验证现状
-- 单元测试 46 项通过（`cargo test --offline --lib`，覆盖 P0/P1 新增逻辑）。
-- 无头 UI 测试 4 项通过（`cargo test --offline --test ui_headless`）。
-- 可用性无头测试 7 项通过（`cargo test --offline --test usability_headless`，含 P0 交互与 P1 快速连接/重连横幅/确认弹窗/滚动条/设置分区截图）。
-- 在 Windows 上完成上述验证；依赖 Linux `sshd` / `lrzsz` 的 `tests/*_e2e.rs` 需在 Linux 环境运行。
+- 单元测试 47 项通过（`cargo test --locked --lib`，覆盖 P0/P1 新增逻辑）。
+- 无头 UI 测试 4 项通过（`cargo test --locked --test ui_headless`）；MFA/ProxyJump 内存服务端端到端 4 项通过（`mfa_jump_e2e`）。
+- 可用性无头测试 7 项通过（`usability_headless`，含 P0 交互与 P1 快速连接/重连横幅/确认弹窗/滚动条/设置分区截图）。
+- Linux CI 通过 `scripts/sshd.Dockerfile` 启动轻量 Debian `sshd` 容器，在宿主侧运行 `ZZZTERM_TEST_SSH_DOCKER=1 ./scripts/with-test-sshd.sh cargo test --locked`，覆盖依赖真实 `sshd` / `lrzsz` 的全部 e2e 测试。
 
 ---
 
