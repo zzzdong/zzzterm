@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor, Rgb};
 use rune::{Color, Family, GridRow, Span, TextStyle};
-
-use crate::theme;
 
 #[derive(Clone, Copy)]
 pub struct VtSize {
@@ -57,18 +57,61 @@ pub struct VtSnapshot {
     pub text_lines: Vec<String>,
 }
 
+/// Terminal appearance derived from application settings and the active palette.
+#[derive(Clone, Debug)]
+pub struct TermAppearance {
+    pub font_size: f32,
+    pub cell_h: f32,
+    pub font_family: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub search_match_bg: Color,
+    pub search_current_bg: Color,
+    pub scrollback_lines: u32,
+}
+
+/// A search match in the terminal buffer (scrollback + visible screen).
+/// `line` is the absolute alacritty grid line (negative = scrollback history).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub line: i32,
+    pub col: u16,
+    pub len: u16,
+}
+
+fn default_search_match_bg() -> Color {
+    Color::srgb(0xf6c177).alpha(0.32)
+}
+
+fn default_search_current_bg() -> Color {
+    Color::srgb(0x7aa2f7).alpha(0.62)
+}
+
+fn default_selection_bg() -> Color {
+    Color::srgb(0x7aa2f7).alpha(0.28)
+}
+
 pub struct VtTerm {
     term: Term<Proxy>,
     parser: Processor,
     cols: u16,
     lines: u16,
+    font_size: f32,
+    cell_h: f32,
     style: TextStyle,
     font_family: String,
     scrollback_lines: u32,
-    on_pty_write: Arc<dyn Fn(String) + Send + Sync>,
     default_fg: Rgb,
     default_bg: Rgb,
-    selection_bg: Option<Color>,
+    /// Whole-screen highlight for the "select all" action.
+    select_all_bg: Option<Color>,
+    /// Highlight color for mouse-drag text selections.
+    pointer_selection_bg: Color,
+    sel_anchor: Option<Point>,
+    search_match_bg: Color,
+    search_current_bg: Color,
+    search_highlights: Vec<SearchHit>,
+    search_current: Option<usize>,
     /// Set to `true` whenever the VT contents or style may have changed.
     /// `snapshot()` returns the cached result until this is cleared.
     dirty: StdCell<bool>,
@@ -110,31 +153,174 @@ impl VtTerm {
             parser: Processor::new(),
             cols,
             lines,
+            font_size,
+            cell_h,
             style,
             font_family: font_family.to_string(),
             scrollback_lines,
-            on_pty_write: on_pty_write_arc,
-            default_fg: Rgb {
-                r: linear_to_srgb_u8(default_fg.r),
-                g: linear_to_srgb_u8(default_fg.g),
-                b: linear_to_srgb_u8(default_fg.b),
-            },
-            default_bg: Rgb {
-                r: linear_to_srgb_u8(default_bg.r),
-                g: linear_to_srgb_u8(default_bg.g),
-                b: linear_to_srgb_u8(default_bg.b),
-            },
-            selection_bg: None,
+            default_fg: color_to_rgb(default_fg),
+            default_bg: color_to_rgb(default_bg),
+            select_all_bg: None,
+            pointer_selection_bg: default_selection_bg(),
+            sel_anchor: None,
+            search_match_bg: default_search_match_bg(),
+            search_current_bg: default_search_current_bg(),
+            search_highlights: Vec::new(),
+            search_current: None,
             dirty: StdCell::new(true),
             cached: RefCell::new(None),
         }
     }
 
-    pub fn set_selection_bg(&mut self, bg: Option<Color>) {
-        if self.selection_bg != bg {
-            self.selection_bg = bg;
+    /// Applies terminal appearance (font metrics/family, default colors, search colors).
+    pub fn apply_appearance(&mut self, appearance: TermAppearance) {
+        let TermAppearance {
+            font_size,
+            cell_h,
+            font_family,
+            fg,
+            bg,
+            search_match_bg,
+            search_current_bg,
+            scrollback_lines,
+        } = appearance;
+        let mut changed = false;
+        if self.scrollback_lines != scrollback_lines {
+            self.scrollback_lines = scrollback_lines;
+            self.term
+                .grid_mut()
+                .update_history(scrollback_lines as usize);
+            changed = true;
+        }
+        if (self.font_size - font_size).abs() > f32::EPSILON
+            || (self.cell_h - cell_h).abs() > f32::EPSILON
+            || self.font_family != font_family
+        {
+            self.font_size = font_size;
+            self.cell_h = cell_h;
+            self.style = TextStyle::new(font_size, 400.0)
+                .lh(cell_h)
+                .mono()
+                .family(Family::intern(&font_family));
+            self.font_family = font_family;
+            changed = true;
+        }
+        let fg_rgb = color_to_rgb(fg);
+        let bg_rgb = color_to_rgb(bg);
+        if self.default_fg != fg_rgb || self.default_bg != bg_rgb {
+            self.default_fg = fg_rgb;
+            self.default_bg = bg_rgb;
+            changed = true;
+        }
+        if self.search_match_bg != search_match_bg {
+            self.search_match_bg = search_match_bg;
+            changed = true;
+        }
+        if self.search_current_bg != search_current_bg {
+            self.search_current_bg = search_current_bg;
+            changed = true;
+        }
+        if changed {
             self.dirty.set(true);
         }
+    }
+
+    pub fn set_selection_highlight(&mut self, bg: Option<Color>) {
+        let mut changed = self.select_all_bg != bg;
+        self.select_all_bg = bg;
+        if bg.is_some() {
+            if self.term.selection.take().is_some() {
+                changed = true;
+            }
+            self.sel_anchor = None;
+        } else if self.term.selection.take().is_some() {
+            changed = true;
+            self.sel_anchor = None;
+        }
+        if changed {
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn set_pointer_selection_bg(&mut self, color: Color) {
+        if self.pointer_selection_bg != color {
+            self.pointer_selection_bg = color;
+            self.dirty.set(true);
+        }
+    }
+
+    fn point_for_cell(&self, row: u16, col: u16) -> Point {
+        let offset = self.term.grid().display_offset() as i32;
+        let line = Line(row as i32 - offset);
+        let max_col = self.cols.saturating_sub(1) as usize;
+        let column = Column((col as usize).min(max_col));
+        Point::new(line, column)
+    }
+
+    /// Starts a drag selection at a displayed cell (row/column relative to the viewport).
+    /// Clears any previous selection until the pointer actually moves.
+    pub fn begin_pointer_selection(&mut self, row: u16, col: u16) {
+        self.select_all_bg = None;
+        self.term.selection = None;
+        self.sel_anchor = Some(self.point_for_cell(row, col));
+        self.dirty.set(true);
+    }
+
+    pub fn update_pointer_selection(&mut self, row: u16, col: u16) -> bool {
+        let Some(anchor) = self.sel_anchor else {
+            return false;
+        };
+        let current = self.point_for_cell(row, col);
+        let (start, end) = if anchor <= current {
+            (anchor, current)
+        } else {
+            (current, anchor)
+        };
+        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+        sel.update(end, Side::Right);
+        if self.term.selection.as_ref() == Some(&sel) {
+            return false;
+        }
+        self.term.selection = Some(sel);
+        self.dirty.set(true);
+        true
+    }
+
+    /// Finishes a drag; a press without movement clears the selection (plain click).
+    pub fn finish_pointer_selection(&mut self, row: u16, col: u16) -> bool {
+        let Some(anchor) = self.sel_anchor else {
+            return false;
+        };
+        let current = self.point_for_cell(row, col);
+        let changed = if anchor == current {
+            let had = self.term.selection.take().is_some();
+            if had {
+                self.dirty.set(true);
+            }
+            had
+        } else {
+            self.update_pointer_selection(row, col)
+        };
+        self.sel_anchor = None;
+        changed
+    }
+
+    pub fn clear_pointer_selection(&mut self) {
+        let changed = self.term.selection.take().is_some();
+        self.sel_anchor = None;
+        if changed {
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_pointer_selection(&self) -> bool {
+        self.term.selection.is_some()
     }
 
     pub fn cols(&self) -> u16 {
@@ -151,6 +337,8 @@ impl VtTerm {
     }
 
     pub fn set_font_metrics(&mut self, font_size: f32, cell_h: f32) {
+        self.font_size = font_size;
+        self.cell_h = cell_h;
         self.style = TextStyle::new(font_size, 400.0)
             .lh(cell_h)
             .mono()
@@ -161,10 +349,125 @@ impl VtTerm {
     pub fn set_font_family(&mut self, font_family: &str) {
         if self.font_family != font_family {
             self.font_family = font_family.to_string();
-            self.style = TextStyle::new(14.0, 400.0)
-                .lh(theme::CELL_H)
+            self.style = TextStyle::new(self.font_size, 400.0)
+                .lh(self.cell_h)
                 .mono()
                 .family(Family::intern(font_family));
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn set_default_colors(&mut self, fg: Color, bg: Color) {
+        let fg_rgb = color_to_rgb(fg);
+        let bg_rgb = color_to_rgb(bg);
+        if self.default_fg != fg_rgb || self.default_bg != bg_rgb {
+            self.default_fg = fg_rgb;
+            self.default_bg = bg_rgb;
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Scrolls the viewport history by `delta` lines (positive = older lines / content moves down).
+    pub fn scroll_lines(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let before = self.term.grid().display_offset();
+        self.term.scroll_display(Scroll::Delta(delta));
+        let after = self.term.grid().display_offset();
+        if after != before {
+            self.dirty.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        let before = self.term.grid().display_offset();
+        if before == 0 {
+            return false;
+        }
+        self.term.scroll_display(Scroll::Bottom);
+        self.dirty.set(true);
+        true
+    }
+
+    /// Scrolls so an absolute grid line (negative = history) is visible.
+    pub fn scroll_to_line(&mut self, line: i32) -> bool {
+        let desired = if line < 0 {
+            (line.unsigned_abs() as usize).min(self.term.grid().history_size())
+        } else {
+            0
+        };
+        let current = self.term.grid().display_offset();
+        if desired == current {
+            return false;
+        }
+        self.term
+            .scroll_display(Scroll::Delta(desired as i32 - current as i32));
+        self.dirty.set(true);
+        true
+    }
+
+    pub fn search(&self, query: &str) -> Vec<SearchHit> {
+        let needle: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let lines = self.lines as i32;
+        let cols = self.cols as usize;
+        let mut hits = Vec::new();
+        for line in -history..lines {
+            let lowered: Vec<char> = (0..cols)
+                .map(|col| {
+                    let cell = &grid[Line(line)][Column(col)];
+                    let ch = if cell.flags.contains(Flags::HIDDEN) {
+                        ' '
+                    } else {
+                        cell.c
+                    };
+                    ch.to_lowercase().next().unwrap_or(' ')
+                })
+                .collect();
+            let mut col = 0usize;
+            while col + needle.len() <= cols {
+                if lowered[col..col + needle.len()] == needle[..] {
+                    hits.push(SearchHit {
+                        line,
+                        col: col as u16,
+                        len: needle.len() as u16,
+                    });
+                }
+                col += 1;
+            }
+        }
+        hits
+    }
+
+    pub fn set_search_highlights(&mut self, hits: &[SearchHit], current: Option<usize>) {
+        let changed = self.search_highlights != hits || self.search_current != current;
+        if changed {
+            self.search_highlights = hits.to_vec();
+            self.search_current = current;
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn clear_search_highlights(&mut self) {
+        if !self.search_highlights.is_empty() || self.search_current.is_some() {
+            self.search_highlights.clear();
+            self.search_current = None;
             self.dirty.set(true);
         }
     }
@@ -172,19 +475,10 @@ impl VtTerm {
     pub fn set_scrollback(&mut self, scrollback_lines: u32) {
         if self.scrollback_lines != scrollback_lines {
             self.scrollback_lines = scrollback_lines;
-            // Recreate the term with new scrolling history config
-            let size = VtSize {
-                cols: self.cols as usize,
-                lines: self.lines as usize,
-            };
-            let config = alacritty_terminal::term::Config {
-                scrolling_history: scrollback_lines as usize,
-                ..Default::default()
-            };
-            let proxy = Proxy {
-                on_pty_write: self.on_pty_write.clone(),
-            };
-            self.term = Term::new(config, &size, proxy);
+            // Resize the history ring in place so existing screen/history content is kept.
+            self.term
+                .grid_mut()
+                .update_history(scrollback_lines as usize);
             self.dirty.set(true);
         }
     }
@@ -221,10 +515,27 @@ impl VtTerm {
             }
         }
 
+        let sel_range = content.selection.as_ref().map(|r| {
+            (
+                r.start.line.0,
+                r.start.column.0,
+                r.end.line.0,
+                r.end.column.0,
+            )
+        });
         let mut rows = Vec::with_capacity(lines);
         let mut text_lines = Vec::with_capacity(lines);
-        for row_cells in &grid {
-            let (grid_row, plain) = self.build_row(row_cells, content.colors);
+        for (row_idx, row_cells) in grid.iter().enumerate() {
+            let abs_line = row_idx as i32 - content.display_offset as i32;
+            let pointer_sel = sel_range.and_then(|(sl, sc, el, ec)| {
+                if abs_line < sl || abs_line > el {
+                    return None;
+                }
+                let start = if abs_line == sl { sc } else { 0 };
+                let end = if abs_line == el { ec } else { cols - 1 };
+                (start <= end && start < cols).then(|| (start, end.min(cols - 1)))
+            });
+            let (grid_row, plain) = self.build_row(row_cells, content.colors, abs_line, pointer_sel);
             rows.push(Rc::new(grid_row));
             text_lines.push(plain);
         }
@@ -246,7 +557,13 @@ impl VtTerm {
         snap
     }
 
-    fn build_row(&self, cells: &[Option<&Cell>], colors: &Colors) -> (GridRow, String) {
+    fn build_row(
+        &self,
+        cells: &[Option<&Cell>],
+        colors: &Colors,
+        abs_line: i32,
+        pointer_sel: Option<(usize, usize)>,
+    ) -> (GridRow, String) {
         let cols = self.cols as usize;
         let mut chars: Vec<char> = vec![' '; cols];
         let mut pinned: Vec<(u16, u16, String)> = Vec::new();
@@ -383,10 +700,30 @@ impl VtTerm {
         }
 
         let plain_trimmed = plain.trim_end().to_string();
-        let row = match self.selection_bg {
-            Some(sel) if !plain_trimmed.is_empty() => row.fill(0, cols as u16, sel),
-            _ => row,
-        };
+        let mut row = row;
+        if let Some((start, end)) = pointer_sel {
+            row = row.fill(start as u16, (end + 1) as u16, self.pointer_selection_bg);
+        }
+        if let Some(sel) = self.select_all_bg
+            && !plain_trimmed.is_empty()
+        {
+            row = row.fill(0, cols as u16, sel);
+        }
+        for (idx, hit) in self.search_highlights.iter().enumerate() {
+            if hit.line != abs_line {
+                continue;
+            }
+            let start = (hit.col as usize).min(cols);
+            let end = (start + hit.len as usize).min(cols);
+            if end > start {
+                let color = if self.search_current == Some(idx) {
+                    self.search_current_bg
+                } else {
+                    self.search_match_bg
+                };
+                row = row.fill(start as u16, end as u16, color);
+            }
+        }
         (row, plain_trimmed)
     }
 }
@@ -403,6 +740,14 @@ fn rune_color(rgb: Rgb) -> Color {
     Color::srgb_u8(rgb.r, rgb.g, rgb.b)
 }
 
+fn color_to_rgb(c: Color) -> Rgb {
+    Rgb {
+        r: linear_to_srgb_u8(c.r),
+        g: linear_to_srgb_u8(c.g),
+        b: linear_to_srgb_u8(c.b),
+    }
+}
+
 fn linear_to_srgb_u8(c: f32) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
@@ -411,6 +756,131 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (s * 255.0).round() as u8
+}
+
+#[cfg(test)]
+fn make_test_term(cols: u16, lines: u16, scrollback: u32) -> VtTerm {
+    VtTerm::new(
+        cols,
+        lines,
+        14.0,
+        19.0,
+        "monospace",
+        scrollback,
+        Color::srgb(0xffffff),
+        Color::srgb(0x000000),
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed_lines(term: &mut VtTerm, count: usize) {
+        let mut data = String::new();
+        for i in 0..count {
+            data.push_str(&format!("line-{i:03}\r\n"));
+        }
+        term.feed(data.as_bytes());
+    }
+
+    #[test]
+    fn wheel_scroll_offsets_history_and_clamps() {
+        let mut term = make_test_term(20, 5, 200);
+        feed_lines(&mut term, 40);
+        assert_eq!(term.display_offset(), 0);
+        assert!(term.history_size() >= 35);
+        assert!(term.scroll_lines(3));
+        assert_eq!(term.display_offset(), 3);
+        assert!(!term.scroll_lines(0));
+        assert!(term.scroll_lines(-100));
+        assert_eq!(term.display_offset(), 0);
+        assert!(!term.scroll_lines(-1));
+        term.scroll_lines(5);
+        assert!(term.scroll_to_bottom());
+        assert_eq!(term.display_offset(), 0);
+    }
+
+    #[test]
+    fn search_finds_scrollback_matches_and_scrolls_to_them() {
+        let mut term = make_test_term(20, 5, 200);
+        feed_lines(&mut term, 60);
+        let hits = term.search("line-012");
+        assert_eq!(hits.len(), 1, "expected one history hit, got {hits:?}");
+        assert!(hits[0].line < 0, "match should live in scrollback history");
+        assert_eq!(hits[0].col, 0);
+        assert_eq!(hits[0].len, 8);
+        assert!(term.scroll_to_line(hits[0].line));
+        assert!(term.display_offset() > 0);
+        let snap = term.snapshot();
+        assert!(
+            snap.text_lines.iter().any(|l| l.contains("line-012")),
+            "scrolled viewport should show the matched line: {:?}",
+            snap.text_lines
+        );
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_handles_empty_query() {
+        let mut term = make_test_term(20, 3, 50);
+        term.feed(b"Hello World\r\n");
+        assert!(term.search("").is_empty());
+        let hits = term.search("hello");
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].col, hits[0].len), (0, 5));
+        let world = term.search("WORLD");
+        assert_eq!(world.len(), 1);
+        assert_eq!(world[0].col, 6);
+    }
+
+    #[test]
+    fn pointer_selection_extracts_text_in_both_directions() {
+        let mut term = make_test_term(20, 4, 50);
+        term.feed(b"hello world\r\nsecond line\r\n");
+        term.begin_pointer_selection(0, 0);
+        assert!(term.update_pointer_selection(0, 4));
+        assert_eq!(term.selection_text().as_deref(), Some("hello"));
+
+        // Backwards drag selects the same inclusive range.
+        term.begin_pointer_selection(0, 6);
+        assert!(term.update_pointer_selection(0, 2));
+        assert_eq!(term.selection_text().as_deref(), Some("llo w"));
+
+        // Multi-line selection crosses the line break.
+        term.begin_pointer_selection(0, 6);
+        assert!(term.update_pointer_selection(1, 5));
+        let text = term.selection_text().unwrap();
+        assert!(text.contains("world") && text.contains("second"), "{text:?}");
+
+        // A press without movement clears the selection.
+        term.begin_pointer_selection(1, 0);
+        term.finish_pointer_selection(1, 0);
+        assert!(!term.has_pointer_selection());
+        assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn scrollback_resize_keeps_screen_content() {
+        let mut term = make_test_term(20, 4, 500);
+        feed_lines(&mut term, 30);
+        let before = term.snapshot().text_lines.clone();
+        term.set_scrollback(80);
+        assert!(term.history_size() <= 80);
+        let after = term.snapshot().text_lines;
+        assert_eq!(after, before, "resizing history must keep visible screen");
+        term.apply_appearance(TermAppearance {
+            font_size: 15.0,
+            cell_h: 20.0,
+            font_family: "monospace".into(),
+            fg: Color::srgb(0xeeeeee),
+            bg: Color::srgb(0x111111),
+            search_match_bg: Color::srgb(0xffcc00).alpha(0.3),
+            search_current_bg: Color::srgb(0x3399ff).alpha(0.6),
+            scrollback_lines: 40,
+        });
+        assert!(term.history_size() <= 40);
+    }
 }
 
 fn resolve_color(color: VtColor, colors: &Colors, default_fg: Rgb, default_bg: Rgb) -> Rgb {

@@ -474,7 +474,16 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
         })
         .build(p);
 
-    let panel = ModalPanel::new("new-connection-panel", "＋ 新建连接", ModalWidth::Medium)
+    let editing = f.editing.is_some();
+    let panel = ModalPanel::new(
+        "new-connection-panel",
+        if editing {
+            "✎ 编辑连接"
+        } else {
+            "＋ 新建连接"
+        },
+        ModalWidth::Medium,
+    )
         .icon(&icons::TERMINAL, Tone::Accent)
         .body(body(s, p, pal))
         .footer_lead(lead)

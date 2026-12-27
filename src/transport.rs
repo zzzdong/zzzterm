@@ -65,6 +65,8 @@ pub struct SshTarget {
     /// When set, a local listener accepts connections and tunnels them through the SSH
     /// session to the specified remote host:port.
     pub port_forwards: Vec<String>,
+    /// Optional command sent to the remote shell right after the PTY starts (with `\r`).
+    pub startup_command: Option<String>,
 }
 
 impl SshTarget {
@@ -87,6 +89,7 @@ impl SshTarget {
             host_key_policy: HostKeyPolicy::default(),
             proxy: None,
             port_forwards: Vec::new(),
+            startup_command: None,
         }
     }
 }
@@ -293,6 +296,7 @@ pub fn spawn_channel_clone(
             sftp_event_tx: parts.sftp_event_tx,
             wake_cb: wake_cb.clone(),
             jump_keepalive: task_jumps,
+            startup_command: None,
         })
         .await;
         if let Ok(mut guard) = wake_cb.lock() {
@@ -1472,6 +1476,7 @@ async fn run_session(
         sftp_event_tx: sftp_event_tx.clone(),
         wake_cb: wake_cb.clone(),
         jump_keepalive: jump_keepalive.clone(),
+        startup_command: target.startup_command.clone(),
     })
     .await;
 
@@ -1589,6 +1594,7 @@ struct ShellChannelTask {
     sftp_event_tx: std::sync::mpsc::Sender<SftpEvent>,
     wake_cb: WakeCallback,
     jump_keepalive: Arc<Vec<client::Handle<SshClientHandler>>>,
+    startup_command: Option<String>,
 }
 
 struct ShellZmState {
@@ -1610,6 +1616,7 @@ async fn run_shell_channel(task: ShellChannelTask) {
         sftp_event_tx,
         wake_cb,
         jump_keepalive: _jump_keepalive,
+        startup_command,
     } = task;
     let mut cmd_rx = cmd_rx;
     let event_tx = &event_tx;
@@ -1649,6 +1656,21 @@ async fn run_shell_channel(task: ShellChannelTask) {
 
     emit(event_tx, TransportEvent::Connected, wake_cb);
 
+    if let Some(cmd) = startup_command {
+        let cmd = cmd.trim();
+        if !cmd.is_empty() {
+            let mut bytes = cmd.as_bytes().to_vec();
+            bytes.push(b'\r');
+            if let Err(e) = channel.data_bytes(bytes).await {
+                emit(
+                    event_tx,
+                    TransportEvent::Error(format!("startup command: {e}")),
+                    wake_cb,
+                );
+            }
+        }
+    }
+
     // SFTP runs on its own subsystem channel and its own tasks on the same russh session;
     // it never touches the terminal channel's `channel.wait()` read loop.
     {
@@ -1665,10 +1687,9 @@ async fn run_shell_channel(task: ShellChannelTask) {
     // Tokio task so the SSH channel read loop never blocks on file I/O or peer replies.
     let mut zm = ShellZmState {
         enabled: true,
-        download_dir: std::env::var("HOME")
-            .map(PathBuf::from)
+        download_dir: crate::store::home_dir()
             .map(|h| h.join("Downloads"))
-            .unwrap_or_else(|_| PathBuf::from("/tmp")),
+            .unwrap_or_else(|| std::env::temp_dir().join("zzzterm-downloads")),
         sniff_holdback: Vec::new(),
         active: None,
         // Remote `rz` announced ZRINIT, waiting for user to pick an upload file.

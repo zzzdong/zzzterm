@@ -3,27 +3,45 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 ![Rust Edition](https://img.shields.io/badge/Rust-Edition%202024-orange)
 
-基于 [Rune](https://github.com/anomalyco/rune) 构建的现代化 SSH 终端，以 [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 作为 VT 解析引擎、[`russh`](https://crates.io/crates/russh) 作为纯 Rust SSH 传输层，支持 **SFTP**、**ZMODEM**、**交互式登录 / MFA 二次验证** 与 **ProxyJump 跳板机**。UI 采用 `anomaly-rune-ui` 组件与 Tokyo Night 配色，终端使用 Rune `El::grid` 直接渲染宽字符、emoji 与 256 色内容。
+基于 [Rune](https://github.com/anomalyco/rune) 构建的现代化 SSH 终端，以 [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 作为 VT 解析引擎、[`russh`](https://crates.io/crates/russh) 作为纯 Rust SSH 传输层，支持 **SFTP**、**ZMODEM**、**交互式登录 / MFA 二次验证**、**ProxyJump 跳板机**、**工作区持久化**、**`~/.ssh/config` 导入**、**分屏**、**鼠标选区**、**滚轮回溯**与**全缓冲搜索**。UI 采用 `anomaly-rune-ui` 组件与 Tokyo Night 配色，终端使用 Rune `El::grid` 直接渲染宽字符、emoji 与 256 色内容。
 
 仓库地址：<https://github.com/zzzdong/zzzterm>
 
 ## 功能特性
 
+- **主机与工作区管理**
+  - 主机与文件夹持久化到 `~/.config/zzzterm/workspace.conf`（Windows 自动回退 `USERPROFILE/.config` / `APPDATA`），重启后保留。
+  - 侧栏文件夹支持**新建、新建子文件夹、重命名、删除**与**拖拽移动/排序**；主机右键可**编辑**（原地更新，保留所属文件夹与连接状态）或删除。
+  - 支持从 `~/.ssh/config` 导入主机（`Host` / `HostName` / `User` / `Port` / `IdentityFile` / `ProxyJump`，自动跳过通配符块并按 host+port+user 去重）。
+  - 侧栏实时搜索过滤；命令面板可搜索主机并执行常用操作。
 - **SSH 连接与认证**
   - 支持密码、私钥（含加密私钥 passphrase 提示）、`ssh-agent` 认证。
+  - 每主机可配置 Keepalive、严格/自动接受主机密钥、连接后启动命令、代理与端口转发。
   - 终端内联**交互式登录**：密码或私钥口令留空时直接在终端界面中提示输入（密码不回显，支持 UTF-8 退格、`Ctrl+C` 取消）。
   - **MFA / 2FA / OTP 多阶段认证**：按服务端 `remaining_methods` 顺序与 `partial_success` 状态驱动；支持密码验证通过后追加动态口令、keyboard-interactive 空 prompts banner 轮、OTP 输错原地重试，以及 JumpServer 风格的多轮“密码 → MFA 码”提示。
   - **ProxyJump 跳板机**：支持 `[user@]host[:port]` 跳板配置（含 IPv6），经 `direct-tcpip` 通道 + `connect_stream` 端到端加密连接目标机；支持最多 4 层嵌套跳板，跳板连接在所有克隆会话存活期间自动保活。
+  - **代理与端口转发**：支持 `socks5://host:port` / `http://host:port` 代理，以及本地端口转发 `local_port:remote_host:remote_port`。
   - **JumpServer 堡垒机双模式**：既可直连堡垒机地址登录后在交互式资产菜单中用键盘选机，也可配置为 ProxyJump 穿透内网目标。
 - **终端与 Tab 管理**
   - `alacritty_terminal` xterm-256color VT 解析，Rune `El::grid` 渲染（宽字符/emoji 使用 pinned cells，保留背景色与文本样式）。
-  - **尺寸自适应**：窗口缩放、侧栏/SFTP 面板开关等布局变化自动重算 `cols × lines`，同步调整本地 VT 并通过 `window-change` 同步远端 PTY。
+  - **滚轮回溯**：滚轮浏览滚动缓冲历史，键盘输入或粘贴时自动回到底部提示符。
+  - **鼠标拖拽选区**：支持正向/反向/多行选区，`Ctrl+Shift+C` 或右键菜单复制；`Ctrl+Shift+A` 全选可见屏幕并高亮。
+  - **`Ctrl+F` 终端搜索**：覆盖可见屏幕与整个回滚缓冲，匹配高亮、`Enter` / `Shift+Enter` / 按钮跳转并自动滚动定位。
+  - **分屏**：同一 SSH 会话上打开独立 channel 的左右窗格，各自搜索/滚动/选择/粘贴，点击或 `Ctrl+Shift+←/→` 切换焦点；窗格尺寸独立自适应。
+  - **本地终端**：支持新建本地 shell 标签页（Windows `cmd`/PowerShell，Unix `$SHELL`）。
+  - **尺寸自适应**：窗口缩放、侧栏/SFTP 面板开关、字号调整等布局变化自动重算 `cols × lines`，同步调整本地 VT 并通过 `window-change` 同步远端 PTY。
   - 侧栏主机**单击仅选中高亮，双击才建立连接**。
   - Tab 头右键菜单：**复制标签页**（新建独立 SSH 连接）、**复制会话**（在同一 SSH 连接上新建 SSH channel，免重新认证）、关闭标签页、关闭其他标签页。原 Tab 关闭后克隆会话仍可继续使用。
+  - **快捷键**：`Ctrl+T` 新建连接、`Ctrl+W` 关闭标签、`Ctrl+K` 命令面板、`Ctrl+,` 设置、`Ctrl+B`/`Ctrl+\` 切换侧栏、`Ctrl+1..9` 切换标签、`Ctrl+F` 查找。
 - **终端右键菜单与剪贴板**
   - **全选**（`Ctrl+Shift+A`）：选中当前可见屏幕行并高亮显示。
-  - **复制**（`Ctrl+Shift+C`）：将选区文本写入系统剪贴板。
-  - **粘贴**（`Ctrl+Shift+V`）：读取剪贴板文本送入 shell（只粘贴文本，不自动回车）。
+  - **复制**（`Ctrl+Shift+C`）：将选区（鼠标选区或全选）写入系统剪贴板。
+  - **粘贴**（`Ctrl+Shift+V`）：读取剪贴板文本送入活动窗格（只粘贴文本，不自动回车）。
+  - 编辑菜单的“清屏”发送 `Ctrl+L` 清屏序列。
+- **设置与外观**
+  - 主题、密度、界面缩放、侧栏宽度、状态栏、毛玻璃侧栏即时生效并持久化到 `~/.config/zzzterm/settings.conf`。
+  - 终端字体族、字号（与网格布局测量同步）、默认前景/背景色随主题与配色实时应用到已打开标签；回滚缓冲行数可实时调整且保留当前屏幕内容；光标闪烁偏好生效。
+  - 新连接默认的 Keepalive 与严格主机密钥校验由设置控制，每主机配置可覆盖。
 - **SFTP 文件管理**（独立子系统通道，不影响终端通道读循环）
   - 同一 SSH 会话上独立的 SFTP subsystem channel 与独立事件循环。
   - 远程目录浏览、面包屑导航、文件选择、上传 / 下载 / 取消、独立传输队列与进度显示。
@@ -32,6 +50,8 @@
   - `zmodem2` sans-I/O 状态机运行在独立 Tokio 任务中，终端上方独立卡片显示进度、速度与取消操作。
   - 兼容真实 `lrzsz`（`sz` / `rz`）在 PTY 下的握手收尾行为。
   - 与 SFTP 双向互斥保护：ZMODEM 传输中拒绝 SFTP 上传/下载，SFTP 传输中拦截 ZMODEM 启动并自动暂停嗅探。
+- **触发器（自动响应/通知）**
+  - 终端输出正则匹配后可自动发送文本/回车并弹出通知（引擎已内置；管理界面在后续路线图中）。
 
 ## 架构设计
 
@@ -62,15 +82,22 @@
 | 路径 | 说明 |
 |---|---|
 | `src/main.rs` / `src/lib.rs` | 程序入口与库导出 |
-| `src/transport.rs` | `russh` 连接、多阶段交互认证、ProxyJump 隧道、channel 克隆、shell 与 SFTP 循环 |
-| `src/vt.rs` | `alacritty_terminal::Term` 封装，转换为 Rune `GridRow`（含宽字符 pinned 与选区高亮） |
+| `src/transport.rs` | `russh` 连接、多阶段交互认证、ProxyJump 隧道、代理、端口转发、channel 克隆、shell 与 SFTP 循环 |
+| `src/vt.rs` | `alacritty_terminal::Term` 封装：渲染、滚轮回溯、全缓冲搜索与高亮、鼠标选区 |
 | `src/zmodem.rs` | ZMODEM 帧嗅探与 `zmodem2` sans-I/O 收发引擎任务 |
-| `src/model.rs` | `AppState`、`TabState`、SFTP/传输/ZMODEM 状态与纯状态转移逻辑 |
-| `src/ui/` | `shell.rs`（主窗口/侧栏/Tab/终端/SFTP/状态栏）、`new_conn.rs`（新建连接弹窗）、`settings.rs`（设置弹窗）、`keys.rs`（按键编码） |
+| `src/model.rs` | `AppState`、`TabState`、SFTP/传输/ZMODEM 状态、搜索/滚动/焦点路由与纯状态转移逻辑 |
+| `src/store.rs` | 跨平台配置目录与主机/文件夹工作区持久化（`workspace.conf`） |
+| `src/ssh_config.rs` | `~/.ssh/config` 导入解析器 |
+| `src/known_hosts.rs` | known_hosts 校验/记录与指纹格式 |
+| `src/local_shell.rs` | 本地 shell 进程桥接（Windows `cmd`/PowerShell、Unix `$SHELL`） |
+| `src/trigger.rs` | 触发器/宏/脚本数据结构与正则匹配引擎 |
+| `src/ui/` | `shell.rs`（主窗口/侧栏/Tab/终端/SFTP/状态栏）、`new_conn.rs`（连接编辑弹窗）、`settings.rs`（设置弹窗）、`prompt.rs`（文件夹名称弹窗）、`keys.rs`（按键编码） |
 | `src/theme.rs` | Tokyo Night 调色板、密度与字号指标 |
 | `src/headless.rs` | 无头 CPU PNG 渲染与 element tree 导出工具 |
 | `examples/grid_bench.rs` | 200×60 `El::grid` 混合 ASCII / 宽字符 / pinned 场景帧耗时基准 |
 | `scripts/` | 本地隔离测试 sshd 启动脚本（user + mount namespace 提供真实 PTY） |
+| `docs/roadmap.md` | 项目定位、差距矩阵、架构重构方向与分阶段路线图 |
+| `docs/ui.md` | 界面布局规格 |
 
 ## 构建与运行
 
@@ -99,10 +126,13 @@ cargo build --release --offline
 
 ### 基本操作
 
-- **侧栏主机**：单击选中高亮，双击发起 SSH 连接。
-- **新建连接**：`Ctrl+T` 或左侧栏/Tab 栏的 `+`。密码留空会在终端内交互提示；在“高级选项”面板可填写跳板机 `ProxyJump`（`[user@]host[:port]`）与跳板机密码（留空则交互输入）。
+- **侧栏主机**：单击选中高亮，双击发起 SSH 连接；右键可连接/编辑/断开/删除。
+- **文件夹**：侧栏顶部文件夹按钮新建文件夹；文件夹右键可重命名、新建子文件夹、删除；拖拽可移动/排序。
+- **新建连接**：`Ctrl+T` 或左侧栏/Tab 栏的 `+`。密码留空会在终端内交互提示；在“高级选项”面板可填写 `ProxyJump`、代理、本地端口转发、启动命令与 Keepalive/主机密钥策略。
+- **导入 SSH 配置**：菜单“文件 → 导入 ~/.ssh/config 主机…”或命令面板（`Ctrl+K`）执行“从 ~/.ssh/config 导入主机”。
 - **Tab 头右键**：`复制标签页`（新开独立连接）、`复制会话`（当前 SSH 连接上新开 channel）、关闭/关闭其他。
-- **终端右键**：`全选`（含高亮）、`复制`、`粘贴`、`取消选择`。
+- **终端右键**：`全选`（含高亮）、`复制`（支持鼠标选区与全选）、`粘贴`、`取消选择`。
+- **终端鼠标**：拖拽选择文本，`Ctrl+Shift+C` 复制；滚轮滚动回滚历史。
 
 ### 常用快捷键
 
@@ -114,9 +144,18 @@ cargo build --release --offline
 | `Ctrl+,` | 打开设置窗口 |
 | `Ctrl+B` / `Ctrl+\` | 切换侧栏显示 |
 | `Ctrl+1` … `Ctrl+9` | 切换到对应序号的标签页 |
+| `Ctrl+F` | 终端查找（全量回滚缓冲；`Enter` 下一个、`Shift+Enter` 上一个、`Esc` 关闭） |
+| `Ctrl+Shift+←/→` | 切换分屏焦点 |
 | `Ctrl+Shift+A` | 终端全选（选中可见屏幕并高亮） |
 | `Ctrl+Shift+C` | 复制终端选区到剪贴板 |
 | `Ctrl+Shift+V` | 从剪贴板粘贴到终端 |
+
+### 配置文件位置
+
+- 工作区（主机与文件夹）：`~/.config/zzzterm/workspace.conf`
+- 应用设置：`~/.config/zzzterm/settings.conf`
+- 主机密钥：`~/.config/zzzterm/known_hosts`（可用 `ZZZTERM_KNOWN_HOSTS` 覆盖）
+- 可用 `ZZZTERM_CONFIG_DIR` 环境变量重定向配置目录。Windows 未设置 `HOME` 时回退 `USERPROFILE/.config/zzzterm` 或 `APPDATA/zzzterm`。
 
 ### ZMODEM 使用方式
 
@@ -141,11 +180,12 @@ cargo build --release --offline
 - 当前环境允许 `unshare` 创建 user/mount namespace（无沙箱限制的本机 Linux 可直接运行）。
 - 若本机 `12222` 端口已有可连接的测试 `sshd`，脚本会直接复用。
 
-其中 `mfa_jump_e2e.rs` 和 `ui_headless.rs` 使用内存 `russh::server` 或无头离线 Tab，不依赖外部 `sshd`，可单独直接运行：
+其中 `mfa_jump_e2e.rs` 和 `ui_headless.rs` 使用内存 `russh::server` 或无头离线 Tab，不依赖外部 `sshd`，可单独直接运行；`usability_headless.rs` 覆盖持久化、文件夹弹窗、滚轮/搜索/鼠标选区与剪贴板复制（在 Windows 与 Linux 上均可运行）：
 
 ```bash
 cargo test --release --offline --test mfa_jump_e2e
 cargo test --release --offline --test ui_headless
+cargo test --release --offline --test usability_headless
 ```
 
 ### `El::grid` 性能基准
@@ -160,10 +200,16 @@ cargo run --release --example grid_bench
 
 ## 已知限制与后续计划
 
-- **主机密钥校验**：当前 `check_server_key` 默认接受服务端公钥（方便测试与首次接入），尚未实现 `known_hosts` 持久化与指纹确认流程；新建连接表单中的相关勾选框目前仅为 UI 状态。
-- **高级选项转发字段**：新建连接高级面板中的 `代理 (SOCKS5/HTTP)` 与 `本地端口转发` 输入框目前仅保留在表单状态，尚未接入 transport 层转发逻辑（跳板机 ProxyJump 已完整接入）。代理功能实现后计划优先补齐 SOCKS5/HTTP CONNECT。
-- **ProxyJump 跳板机自身配置认证**：表单中跳板机配置密码用于密码认证，留空时可交互输入密码或 OTP；暂不支持为跳板机单独指定私钥文件（若跳板机有交互式 MFA 仍可正常完成）。
-- **终端全选范围**：右键“全选”当前针对可见屏幕行，尚未包含 `alacritty_terminal` 的回滚缓冲历史。
+详细路线图、对标差距矩阵与架构重构方向见 [`docs/roadmap.md`](docs/roadmap.md)。当前主要限制：
+
+- **Agent 转发**：设置中的“Agent 转发”开关目前仅保存偏好，尚未接入服务端 forwarding 请求（SSH Agent 认证本身可用）；`-R` 远程转发与 `-D` 动态转发尚未提供。
+- **光标形状**：受 Rune `El::grid` 能力限制，目前仅渲染块状光标；光标样式偏好会被保存，线/下划线光标计划在 P2 补齐。
+- **会话恢复与自动重连**：`restore_session` 偏好已可配置，但标签/连接恢复与断线自动重连尚未实现。
+- **SFTP 文件操作**：已支持浏览/上传/下载/取消/队列；远程新建目录、重命名、删除、多选、覆盖策略与并发上限调度计划在 P1 补齐。
+- **终端高级交互**：全缓冲搜索/滚动/鼠标选区已可用；双击选词、拖动自动滚动、滚动条、URL 点击、应用鼠标上报模式（vim/tmux 鼠标）计划在 P1 补齐。
+- **触发器管理界面**：触发器引擎与单元测试已内置，但设置/管理 UI 与持久化尚未提供。
+- **键位与编码**：快捷键页面为只读；终端文本按 UTF-8 处理，`encoding` 设置仅保存偏好。
+- **e2e 环境**：依赖 Linux 隔离 `sshd` 与 `lrzsz` 的端到端测试请在 Linux 环境运行 `./scripts/with-test-sshd.sh cargo test --offline`。
 
 ## 许可证
 

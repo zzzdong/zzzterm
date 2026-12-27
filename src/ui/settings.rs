@@ -267,13 +267,14 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
 
             SettingsSection::new("settings-terminal-card", "终端显示")
                 .row(
-                    SettingsRow::new("row-font-family", "字体族")
+                    SettingsRow::new("row-font-family", "终端字体")
                         .control(
                             TextInput::new(&s.settings.font_family_edit)
                                 .placeholder(theme::MONO_STACK)
                                 .width(Some(0.0))
                                 .on_edit(|s: &mut AppState| {
                                     s.settings.font_family = s.settings.font_family_edit.text.clone();
+                                    s.sync_appearance();
                                     &mut s.settings.font_family_edit
                                 })
                                 .build(p.k),
@@ -281,26 +282,33 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                         .build(p),
                 )
                 .row(
-                    SettingsRow::new("row-font-size", "字号 / 行高")
+                    SettingsRow::new("row-font-size", "字号")
                         .control(
                             TextInput::new(&s.settings.font_size_edit)
-                                .placeholder("14 pt / 19 px")
+                                .placeholder("14")
                                 .width(Some(120.0))
                                 .on_edit(|s: &mut AppState| {
                                     if let Ok(f) = s.settings.font_size_edit.text.trim().parse::<f32>()
                                         && (1.0..=72.0).contains(&f)
                                     {
                                         s.settings.font_size = f;
+                                        s.sync_appearance();
                                     }
                                     &mut s.settings.font_size_edit
                                 })
                                 .build(p.k),
                         )
-                        .description(format!("{:.0} pt / {} px", s.settings.font_size, theme::CELL_H))
+                        .description(format!(
+                            "{:.0} pt / 单元格 {:.1}×{:.1} px",
+                            s.settings.terminal_font_size(),
+                            s.settings.terminal_cell_w(),
+                            s.settings.terminal_cell_h()
+                        ))
                         .build(p),
                 )
                 .row(
                     SettingsRow::new("row-cursor-style", "光标样式")
+                        .description("Rune 网格当前为块状光标；样式偏好会被保存")
                         .control(cursor_seg)
                         .build(p),
                 )
@@ -313,6 +321,7 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 )
                 .row(
                     SettingsRow::new("row-scrollback", "滚动缓冲行数")
+                        .description(format!("当前 {} 行（实时生效）", s.settings.scrollback_lines))
                         .control(
                             TextInput::new(&s.settings.scrollback_edit)
                                 .placeholder("5000")
@@ -322,12 +331,12 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                                         && (100..=100000).contains(&n)
                                     {
                                         s.settings.scrollback_lines = n;
+                                        s.sync_appearance();
                                     }
                                     &mut s.settings.scrollback_edit
                                 })
                                 .build(p.k),
                         )
-                        .description(format!("当前 {} 行", s.settings.scrollback_lines))
                         .build(p),
                 )
                 .row(
@@ -358,15 +367,16 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                     .build(p),
             )
             .row(
-                SettingsRow::new("row-known-hosts", "known_hosts 策略")
-                    .description("严格校验将在后续接入 known_hosts 存储")
+                SettingsRow::new("row-known-hosts", "严格主机密钥校验")
+                    .description("新连接默认值：启用后拒绝未记录在 known_hosts 中的主机密钥")
                     .switch(s.settings.strict_host_key, |s: &mut AppState, on| {
                         s.settings.strict_host_key = on;
                     })
                     .build(p),
             )
             .row(
-                SettingsRow::new("row-keepalive", "Keepalive 间隔")
+                SettingsRow::new("row-keepalive", "新连接默认 Keepalive")
+                    .description("启用后每 30 秒发送一次 SSH 心跳")
                     .switch(s.settings.keepalive, |s: &mut AppState, on| {
                         s.settings.keepalive = on;
                     })
@@ -379,6 +389,7 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
             )
             .row(
                 SettingsRow::new("row-agent-forward", "Agent 转发")
+                    .description("计划中：当前仅支持使用本机 ssh-agent 认证")
                     .switch(s.settings.agent_forwarding, |s: &mut AppState, on| {
                         s.settings.agent_forwarding = on;
                     })
@@ -396,7 +407,8 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 .build(p);
             SettingsSection::new("settings-transfer-card", "传输设置")
                 .row(
-                    SettingsRow::new("row-sftp-conc", "SFTP 并发数")
+                    SettingsRow::new("row-sftp-conc", "SFTP 传输并发")
+                        .description("上传/下载在独立任务中并发执行（并发上限调度计划中）")
                         .control(conc_seg)
                         .build(p),
                 )
@@ -409,7 +421,11 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 )
                 .row(
                     SettingsRow::new("row-download-dir", "默认下载目录")
-                        .control(text("~/Downloads").font(p.meta()).color(p.muted()))
+                        .control(
+                            text(s.main.sftp.download_dir.clone())
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
                         .build(p),
                 )
                 .row(
@@ -425,13 +441,17 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
             } else {
                 "Ctrl"
             };
-            let pairs: [(&str, Vec<&str>); 7] = [
+            let pairs: [(&str, Vec<&str>); 11] = [
                 ("命令面板", vec![primary, "K"]),
                 ("新建连接", vec![primary, "T"]),
                 ("关闭当前标签页", vec![primary, "W"]),
                 ("打开设置", vec![primary, ","]),
                 ("切换侧栏", vec![primary, "B"]),
                 ("切换标签页 1–9", vec![primary, "1..9"]),
+                ("终端查找", vec![primary, "F"]),
+                ("切换分屏焦点", vec![primary, "Shift", "←/→"]),
+                ("终端全选", vec![primary, "Shift", "A"]),
+                ("复制 / 粘贴选区", vec![primary, "Shift", "C / V"]),
                 ("终端内换行/Tab", vec!["Tab"]),
             ];
             let mut card = SettingsSection::new("settings-shortcuts-card", "快捷键");

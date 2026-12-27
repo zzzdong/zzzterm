@@ -3,10 +3,6 @@
 
 use std::path::Path;
 
-thread_local! {
-    static CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +18,7 @@ use crate::transport::{
     SftpCommand, SftpEvent, SshAuth, SshSessionHandle, SshTarget, TransportEvent,
     spawn_connection_test, spawn_ssh,
 };
-use crate::vt::VtTerm;
+use crate::vt::{SearchHit, TermAppearance, VtTerm};
 use crate::zmodem::{ZmInitKind, ZmTransportEvent};
 
 pub type HostId = u64;
@@ -94,6 +90,7 @@ impl JumpHostConfig {
             host_key_policy: HostKeyPolicy::default(),
             proxy: None,
             port_forwards: Vec::new(),
+            startup_command: None,
         }
     }
 }
@@ -153,7 +150,7 @@ pub struct FolderEntry {
     pub expanded: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HostEntry {
     pub id: HostId,
     pub name: String,
@@ -175,6 +172,39 @@ pub struct HostEntry {
     pub port_forwards: Vec<String>,
     /// Which folder this host belongs to (None = root level).
     pub folder_id: Option<HostId>,
+    /// Send SSH keepalives every 30s while connected.
+    pub keepalive: bool,
+    /// Accept and remember unknown host keys (false = strict known_hosts).
+    pub accept_unknown_host: bool,
+    /// Optional command automatically run after the remote shell starts.
+    pub startup_command: String,
+}
+
+impl Default for HostEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            auth: AuthMethod::Password,
+            password: String::new(),
+            key_path: String::new(),
+            key_passphrase: String::new(),
+            favorite: false,
+            recent: false,
+            status: HostStatus::Disconnected,
+            open_tab: None,
+            jump: None,
+            proxy: None,
+            port_forwards: Vec::new(),
+            folder_id: None,
+            keepalive: true,
+            accept_unknown_host: true,
+            startup_command: String::new(),
+        }
+    }
 }
 
 impl HostEntry {
@@ -194,12 +224,18 @@ impl HostEntry {
             auth,
             cols: cols as u32,
             rows: rows as u32,
-            keepalive_secs: Some(30),
+            keepalive_secs: self.keepalive.then_some(30),
             interactive: true,
             jump: self.jump.as_ref().map(|j| Box::new(j.to_target())),
-            host_key_policy: HostKeyPolicy::default(),
+            host_key_policy: if self.accept_unknown_host {
+                HostKeyPolicy::Accept
+            } else {
+                HostKeyPolicy::Strict
+            },
             proxy: self.proxy.clone(),
             port_forwards: self.port_forwards.clone(),
+            startup_command: (!self.startup_command.trim().is_empty())
+                .then(|| self.startup_command.trim().to_string()),
         }
     }
 }
@@ -423,6 +459,40 @@ impl TermHandle {
         self.app_cursor = snap.app_cursor;
     }
 
+    /// Applies terminal appearance (font, default colors, search highlight colors) to the VT.
+    pub fn apply_appearance(&mut self, appearance: TermAppearance) {
+        self.vt.apply_appearance(appearance);
+        self.refresh_snapshot();
+    }
+
+    /// Scrolls the terminal viewport (positive = older history lines).
+    pub fn scroll_lines(&mut self, delta: i32) -> bool {
+        if self.vt.scroll_lines(delta) {
+            self.refresh_snapshot();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        if self.vt.scroll_to_bottom() {
+            self.refresh_snapshot();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scroll_to_line(&mut self, line: i32) -> bool {
+        if self.vt.scroll_to_line(line) {
+            self.refresh_snapshot();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn pump(&mut self, conn: &mut ConnectionStatus) -> bool {
         let mut changed = false;
         // SSH session events.
@@ -497,14 +567,46 @@ impl TermHandle {
     pub fn set_selection_highlight(&mut self, color: Option<Color>) {
         let changed = self.sel_bg != color;
         self.sel_bg = color;
-        if changed {
-            self.vt.set_selection_bg(color);
+        if changed || color.is_none() {
+            self.vt.set_selection_highlight(color);
             self.refresh_snapshot();
         }
     }
 
     pub fn clear_selection(&mut self) {
         self.set_selection_highlight(None);
+    }
+
+    /// Starts a mouse-drag text selection at a displayed cell of this pane.
+    pub fn begin_pointer_selection(&mut self, row: u16, col: u16) {
+        self.sel_bg = None;
+        self.vt.begin_pointer_selection(row, col);
+        self.refresh_snapshot();
+    }
+
+    pub fn update_pointer_selection(&mut self, row: u16, col: u16) -> bool {
+        if self.vt.update_pointer_selection(row, col) {
+            self.refresh_snapshot();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish_pointer_selection(&mut self, row: u16, col: u16) -> bool {
+        let changed = self.vt.finish_pointer_selection(row, col);
+        if changed {
+            self.refresh_snapshot();
+        }
+        changed
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.vt.selection_text()
+    }
+
+    pub fn has_pointer_selection(&self) -> bool {
+        self.vt.has_pointer_selection()
     }
 
     pub fn drain_sftp(&self) -> Vec<SftpEvent> {
@@ -530,6 +632,8 @@ pub struct TabState {
     pub sftp: TabSftpState,
     pub sftp_enabled: bool,
     pub split: bool,
+    /// Which pane receives keyboard/paste/search actions when split.
+    pub focus_right: bool,
     pub cols: u16,
     pub lines: u16,
     pub zmodem: ZmodemState,
@@ -544,8 +648,8 @@ pub struct TabState {
     pub sel_all: bool,
     /// Terminal search state.
     pub search_query: Option<String>,
-    /// List of (line_index, col_index, match_len) for all matches in visible text.
-    pub search_matches: Vec<(usize, usize, usize)>,
+    /// Search hits across scrollback + visible screen for the focused pane.
+    pub search_matches: Vec<SearchHit>,
     /// Index into `search_matches` for the currently highlighted match.
     pub search_current: usize,
     /// Trigger engine for output pattern matching and auto-actions.
@@ -553,11 +657,37 @@ pub struct TabState {
 }
 
 impl TabState {
-    /// Starts a terminal search for the given query.
+    /// Returns the terminal handle that currently owns input focus (left pane by default).
+    pub fn focused_term(&self) -> &TermHandle {
+        if self.focus_right
+            && let Some(right) = &self.term_right
+        {
+            return right;
+        }
+        &self.term
+    }
+
+    pub fn focused_term_mut(&mut self) -> &mut TermHandle {
+        if self.focus_right
+            && let Some(right) = self.term_right.as_mut()
+        {
+            return right;
+        }
+        &mut self.term
+    }
+
+    /// Switches split focus; ignored when the tab is not split.
+    pub fn set_focus_right(&mut self, right: bool) {
+        self.focus_right = right && self.term_right.is_some();
+    }
+
+    /// Starts a search over scrollback + visible screen of the focused pane and jumps to
+    /// the first match.
     pub fn start_search(&mut self, query: String) {
         self.search_query = Some(query.clone());
-        self.search_matches = self.compute_matches(&query);
-        self.search_current = if self.search_matches.is_empty() { 0 } else { 0 };
+        self.search_matches = self.focused_term().vt.search(&query);
+        self.search_current = 0;
+        self.jump_to_search_current();
     }
 
     /// Moves to the next search match.
@@ -566,6 +696,7 @@ impl TabState {
             return false;
         }
         self.search_current = (self.search_current + 1) % self.search_matches.len();
+        self.jump_to_search_current();
         true
     }
 
@@ -579,34 +710,81 @@ impl TabState {
         } else {
             self.search_current - 1
         };
+        self.jump_to_search_current();
         true
     }
 
-    /// Clears the current search.
+    /// Clears the current search and removes highlights.
     pub fn clear_search(&mut self) {
         self.search_query = None;
         self.search_matches.clear();
         self.search_current = 0;
+        let term = self.focused_term_mut();
+        term.vt.clear_search_highlights();
+        term.refresh_snapshot();
     }
 
-    /// Computes all matches for a query in the visible terminal text.
-    fn compute_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
-        let mut matches = Vec::new();
-        if query.is_empty() {
-            return matches;
+    /// Re-runs the active query after new output arrives, preserving the current match line
+    /// when possible (does not move the viewport).
+    pub fn refresh_search_after_output(&mut self) {
+        let Some(query) = self.search_query.clone() else {
+            return;
+        };
+        let hits = self.focused_term().vt.search(&query);
+        if hits == self.search_matches {
+            return;
         }
-        let q_lower = query.to_lowercase();
-        for (line_idx, line) in self.term.text_lines.iter().enumerate() {
-            let line_lower = line.to_lowercase();
-            let mut start = 0;
-            while let Some(pos) = line_lower[start..].find(&q_lower) {
-                let abs_pos = start + pos;
-                matches.push((line_idx, abs_pos, query.len()));
-                start = abs_pos + 1;
-            }
+        let current_line = self
+            .search_matches
+            .get(self.search_current)
+            .map(|h| h.line);
+        self.search_matches = hits;
+        if let Some(line) = current_line
+            && let Some(idx) = self.search_matches.iter().position(|h| h.line == line)
+        {
+            self.search_current = idx;
+        } else if self.search_matches.is_empty() {
+            self.search_current = 0;
+        } else {
+            self.search_current = self.search_current.min(self.search_matches.len() - 1);
         }
-        matches
+        self.sync_search_highlights();
     }
+
+    fn jump_to_search_current(&mut self) {
+        if let Some(hit) = self.search_matches.get(self.search_current).copied() {
+            self.focused_term_mut().scroll_to_line(hit.line);
+        }
+        self.sync_search_highlights();
+    }
+
+    fn sync_search_highlights(&mut self) {
+        let current = if self.search_matches.is_empty() {
+            None
+        } else {
+            Some(self.search_current.min(self.search_matches.len() - 1))
+        };
+        let hits = self.search_matches.clone();
+        let term = self.focused_term_mut();
+        term.vt.set_search_highlights(&hits, current);
+        term.refresh_snapshot();
+    }
+}
+
+/// Applies terminal appearance derived from settings + palette to one terminal handle.
+fn apply_term_style(term: &mut TermHandle, settings: &SettingsState, palette: &theme::Palette) {
+    term.vt
+        .set_pointer_selection_bg(palette.accent.alpha(0.28));
+    term.apply_appearance(TermAppearance {
+        font_size: settings.terminal_font_size(),
+        cell_h: settings.terminal_cell_h(),
+        font_family: settings.font_family.clone(),
+        fg: palette.text,
+        bg: palette.bg,
+        search_match_bg: palette.warning.alpha(0.32),
+        search_current_bg: palette.accent.alpha(0.62),
+        scrollback_lines: settings.scrollback_lines,
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -637,9 +815,14 @@ impl Default for SftpState {
             open: false,
             upload_edit: TextEdit::new(""),
             zmodem_upload_edit: TextEdit::new(""),
-            download_dir: std::env::var("HOME")
-                .map(|h| format!("{h}/Downloads"))
-                .unwrap_or_else(|_| "/tmp".into()),
+            download_dir: crate::store::home_dir()
+                .map(|h| h.join("Downloads").to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("zzzterm-downloads")
+                        .to_string_lossy()
+                        .into_owned()
+                }),
         }
     }
 }
@@ -949,18 +1132,27 @@ impl SettingsState {
     }
 
     pub fn save_path() -> Option<std::path::PathBuf> {
-        let dir = CONFIG_DIR_OVERRIDE
-            .with(|slot| slot.borrow().clone())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join(".config/zzzterm"))
-            });
-        dir.map(|d| d.join("settings.conf"))
+        Some(crate::store::settings_path())
     }
 
     /// Overrides the per-thread config directory (used by headless tests to isolate state).
     pub fn set_config_dir_override(dir: Option<std::path::PathBuf>) {
-        CONFIG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = dir);
+        crate::store::set_config_dir_override(dir);
+    }
+
+    /// Effective terminal font size in points (`font_size` scaled by UI scale).
+    pub fn terminal_font_size(&self) -> f32 {
+        self.font_size * self.ui_scale
+    }
+
+    /// Effective terminal cell width used by both `El::grid` and layout measurement.
+    pub fn terminal_cell_w(&self) -> f32 {
+        theme::CELL_W * self.ui_scale * (self.font_size / theme::FONT_SIZE)
+    }
+
+    /// Effective terminal cell height used by both `El::grid` and layout measurement.
+    pub fn terminal_cell_h(&self) -> f32 {
+        theme::CELL_H * self.ui_scale * (self.font_size / theme::FONT_SIZE)
     }
 
     pub fn persist(&self) -> Result<(), String> {
@@ -1117,6 +1309,8 @@ pub struct NewConnectionForm {
     pub keepalive: bool,
     pub accept_unknown_host: bool,
     pub startup_command: TextEdit,
+    /// `Some(id)` when editing an existing saved host; `None` when creating a new one.
+    pub editing: Option<HostId>,
     pub test_status: TestStatus,
     pub errors: FormErrors,
     pub confirm_close: ConfirmState,
@@ -1144,6 +1338,7 @@ impl NewConnectionForm {
             keepalive: true,
             accept_unknown_host: true,
             startup_command: TextEdit::new(""),
+            editing: None,
             test_status: TestStatus::Idle,
             errors: FormErrors::default(),
             confirm_close: ConfirmState::Idle,
@@ -1175,6 +1370,10 @@ impl NewConnectionForm {
             jump_password: TextEdit::new(jump_password),
             proxy: TextEdit::new(h.proxy.clone().unwrap_or_default()),
             port_forward: TextEdit::new(h.port_forwards.join("; ")),
+            keepalive: h.keepalive,
+            accept_unknown_host: h.accept_unknown_host,
+            startup_command: TextEdit::new(h.startup_command.clone()),
+            editing: Some(h.id),
             ..Self::new()
         };
         f.baseline = f.fingerprint();
@@ -1328,6 +1527,8 @@ impl NewConnectionForm {
             } else {
                 self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             },
+            startup_command: (!self.startup_command.text.trim().is_empty())
+                .then(|| self.startup_command.text.trim().to_string()),
         })
     }
 
@@ -1378,6 +1579,9 @@ impl NewConnectionForm {
             } else {
                 self.port_forward.text.trim().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             },
+            keepalive: self.keepalive,
+            accept_unknown_host: self.accept_unknown_host,
+            startup_command: self.startup_command.text.trim().to_string(),
         })
     }
 }
@@ -1388,10 +1592,27 @@ impl Default for NewConnectionForm {
     }
 }
 
+/// Action performed when the user confirms a single-line prompt dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptAction {
+    NewFolder { parent_id: Option<HostId> },
+    RenameFolder { folder_id: HostId },
+}
+
+/// Lightweight single-line modal prompt (folder creation / rename).
+pub struct PromptDialog {
+    pub title: String,
+    pub placeholder: String,
+    pub edit: TextEdit,
+    pub action: PromptAction,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     pub main: MainState,
     pub settings: SettingsState,
     pub new_conn: Option<NewConnectionForm>,
+    pub prompt: Option<PromptDialog>,
     pub settings_open: bool,
     pub palette: PaletteState,
     pub menus: Vec<MenuState>,
@@ -1418,12 +1639,28 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Static-data initial state per ui.md §5 step 1: sidebar hosts present, zero open tabs.
+    /// Initial state: restores the persisted workspace when available, otherwise seeds
+    /// the demo hosts/folders so the first-run window is not empty.
     pub fn new() -> Self {
         let settings = SettingsState::load();
+        let (hosts, folders, next_host_id, next_folder_id) = match crate::store::load_workspace() {
+            Some(mut ws) => {
+                for h in &mut ws.hosts {
+                    h.status = HostStatus::Disconnected;
+                    h.open_tab = None;
+                }
+                (ws.hosts, ws.folders, ws.next_host_id, ws.next_folder_id)
+            }
+            None => (
+                Self::seed_hosts(),
+                Self::seed_folders(),
+                100,
+                1002,
+            ),
+        };
         let mut main = MainState {
-            hosts: Self::seed_hosts(),
-            folders: Self::seed_folders(),
+            hosts,
+            folders,
             host_filter: String::new(),
             host_filter_edit: TextEdit::new(""),
             tabs: Vec::new(),
@@ -1434,7 +1671,7 @@ impl AppState {
             density: settings.density,
             sidebar_open: true,
             selected_host: None,
-            next_folder_id: 1000,
+            next_folder_id,
             drag_target: None,
         };
         Self::sync_main_appearance_from(&settings, &mut main);
@@ -1442,6 +1679,7 @@ impl AppState {
             main,
             settings,
             new_conn: None,
+            prompt: None,
             settings_open: false,
             palette: PaletteState::default(),
             menus: (0..5).map(|_| MenuState::new()).collect(),
@@ -1453,7 +1691,7 @@ impl AppState {
             term_viewport_cells: (DEFAULT_COLS, DEFAULT_LINES),
             now: 0.0,
             terminal_focused: true,
-            next_host_id: 100,
+            next_host_id,
             next_tab_id: 1,
             next_transfer_id: 1,
             waker_slot: Arc::new(Mutex::new(None)),
@@ -1481,6 +1719,9 @@ impl AppState {
                 open_tab: None,
                 folder_id: None,
                 jump: None,
+                keepalive: true,
+                accept_unknown_host: true,
+                startup_command: String::new(),
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1500,6 +1741,9 @@ impl AppState {
                 open_tab: None,
                 folder_id: None,
                 jump: None,
+                keepalive: true,
+                accept_unknown_host: true,
+                startup_command: String::new(),
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1519,6 +1763,9 @@ impl AppState {
                 open_tab: None,
                 folder_id: None,
                 jump: None,
+                keepalive: true,
+                accept_unknown_host: true,
+                startup_command: String::new(),
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1538,6 +1785,9 @@ impl AppState {
                 open_tab: None,
                 folder_id: None,
                 jump: None,
+                keepalive: true,
+                accept_unknown_host: true,
+                startup_command: String::new(),
                 proxy: None,
                 port_forwards: Vec::new(),
             },
@@ -1701,10 +1951,20 @@ impl AppState {
     fn sync_main_appearance_from(settings: &SettingsState, main: &mut MainState) {
         main.theme = settings.theme;
         main.density = settings.density;
-        let font_size = theme::FONT_SIZE * settings.ui_scale;
-        let cell_h = theme::CELL_H * settings.ui_scale;
+        let dark = main.theme.dark_override().unwrap_or(true);
+        let palette = theme::Palette::resolve(settings.theme, settings.color_scheme, dark);
+        let selection_bg = palette.accent.alpha(0.28);
         for tab in &mut main.tabs {
-            tab.term.set_font_metrics(font_size, cell_h);
+            apply_term_style(&mut tab.term, settings, &palette);
+            if let Some(right) = &mut tab.term_right {
+                apply_term_style(right, settings, &palette);
+            }
+            if tab.sel_all {
+                tab.term.set_selection_highlight(Some(selection_bg));
+                if let Some(right) = &mut tab.term_right {
+                    right.set_selection_highlight(Some(selection_bg));
+                }
+            }
         }
     }
 
@@ -1713,21 +1973,73 @@ impl AppState {
         self.main.tabs.iter().find(|t| t.id == id)
     }
 
+    /// Palette resolved for terminal colors (System mode falls back to dark for terminals).
+    fn resolve_palette(&self) -> theme::Palette {
+        let dark = self.main.theme.dark_override().unwrap_or(true);
+        theme::Palette::resolve(self.main.theme, self.settings.color_scheme, dark)
+    }
+
     pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
         let id = self.main.active_tab?;
         self.main.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Starts a search on the active tab (empty query clears the search).
+    pub fn search_active(&mut self, query: String) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if query.is_empty() {
+            tab.clear_search();
+        } else {
+            tab.start_search(query);
+        }
+    }
+
+    /// Moves the active tab's search to the next/previous match.
+    pub fn search_step(&mut self, forward: bool) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if forward {
+            tab.find_next()
+        } else {
+            tab.find_previous()
+        }
+    }
+
+    /// Clears the active tab's search query and highlights.
+    pub fn clear_active_search(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.clear_search();
+        }
+    }
+
     pub fn open_new_connection(&mut self) {
-        if self.settings_open || self.new_conn.is_some() {
+        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
             return;
         }
         self.palette.close();
-        self.new_conn = Some(NewConnectionForm::new());
+        let mut form = NewConnectionForm::new();
+        form.accept_unknown_host = !self.settings.strict_host_key;
+        form.keepalive = self.settings.keepalive;
+        self.new_conn = Some(form);
+    }
+
+    /// Opens the connection editor pre-filled with an existing host.
+    pub fn open_edit_connection(&mut self, host_id: HostId) {
+        if self.settings_open || self.prompt.is_some() {
+            return;
+        }
+        let Some(host) = self.main.hosts.iter().find(|h| h.id == host_id) else {
+            return;
+        };
+        self.palette.close();
+        self.new_conn = Some(NewConnectionForm::from_host(host));
     }
 
     pub fn open_settings(&mut self) {
-        if self.new_conn.is_some() || self.settings_open {
+        if self.new_conn.is_some() || self.settings_open || self.prompt.is_some() {
             return;
         }
         self.palette.close();
@@ -1785,7 +2097,116 @@ impl AppState {
     pub fn toggle_folder(&mut self, folder_id: HostId) {
         if let Some(f) = self.main.folders.iter_mut().find(|f| f.id == folder_id) {
             f.expanded = !f.expanded;
+            self.persist_workspace_quiet();
         }
+    }
+
+    /// Writes hosts, folders and id counters to the workspace file.
+    pub fn persist_workspace(&self) -> Result<(), String> {
+        let data = crate::store::WorkspaceData {
+            hosts: self.main.hosts.clone(),
+            folders: self.main.folders.clone(),
+            next_host_id: self.next_host_id,
+            next_folder_id: self.main.next_folder_id,
+        };
+        crate::store::save_workspace(&data)
+    }
+
+    fn persist_workspace_quiet(&self) {
+        if let Err(e) = self.persist_workspace() {
+            eprintln!("[zzzterm] workspace persist failed: {e}");
+        }
+    }
+
+    /// Opens the folder-name prompt to create a folder (at root or under `parent_id`).
+    pub fn open_new_folder(&mut self, parent_id: Option<HostId>) {
+        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
+            return;
+        }
+        if let Some(pid) = parent_id
+            && !self.main.folders.iter().any(|f| f.id == pid)
+        {
+            return;
+        }
+        self.palette.close();
+        self.prompt = Some(PromptDialog {
+            title: if parent_id.is_some() {
+                "新建子文件夹".to_string()
+            } else {
+                "新建文件夹".to_string()
+            },
+            placeholder: "文件夹名称".to_string(),
+            edit: TextEdit::new(""),
+            action: PromptAction::NewFolder { parent_id },
+            error: None,
+        });
+    }
+
+    /// Opens the rename prompt for an existing folder.
+    pub fn open_rename_folder(&mut self, folder_id: HostId) {
+        if self.settings_open || self.new_conn.is_some() || self.prompt.is_some() {
+            return;
+        }
+        let Some(folder) = self.main.folders.iter().find(|f| f.id == folder_id) else {
+            return;
+        };
+        let current = folder.name.clone();
+        self.palette.close();
+        self.prompt = Some(PromptDialog {
+            title: "重命名文件夹".to_string(),
+            placeholder: "文件夹名称".to_string(),
+            edit: TextEdit::new(current),
+            action: PromptAction::RenameFolder { folder_id },
+            error: None,
+        });
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.prompt = None;
+    }
+
+    /// Validates and applies the active folder prompt. Returns `false` if validation failed.
+    pub fn confirm_prompt(&mut self) -> bool {
+        let Some(mut prompt) = self.prompt.take() else {
+            return false;
+        };
+        let name = prompt.edit.text.trim().to_string();
+        if name.is_empty() {
+            prompt.error = Some("名称不能为空".to_string());
+            self.prompt = Some(prompt);
+            return false;
+        }
+        match prompt.action {
+            PromptAction::NewFolder { parent_id } => {
+                if let Some(pid) = parent_id
+                    && !self.main.folders.iter().any(|f| f.id == pid)
+                {
+                    prompt.error = Some("父文件夹不存在".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                }
+                let id = self.main.next_folder_id;
+                self.main.next_folder_id += 1;
+                self.main.folders.push(FolderEntry {
+                    id,
+                    name,
+                    parent_id,
+                    expanded: true,
+                });
+                if let Some(pid) = parent_id
+                    && let Some(parent) = self.main.folders.iter_mut().find(|f| f.id == pid)
+                {
+                    parent.expanded = true;
+                }
+            }
+            PromptAction::RenameFolder { folder_id } => {
+                if let Some(f) = self.main.folders.iter_mut().find(|f| f.id == folder_id) {
+                    f.name = name;
+                }
+            }
+        }
+        self.persist_workspace_quiet();
+        true
     }
 
     /// Remove a host from the sidebar (and close its tab if open).
@@ -1798,6 +2219,7 @@ impl AppState {
             if self.main.selected_host == Some(host_id) {
                 self.main.selected_host = None;
             }
+            self.persist_workspace_quiet();
         }
     }
 
@@ -1805,6 +2227,7 @@ impl AppState {
     pub fn rename_folder(&mut self, folder_id: HostId, new_name: &str) {
         if let Some(f) = self.main.folders.iter_mut().find(|f| f.id == folder_id) {
             f.name = new_name.to_string();
+            self.persist_workspace_quiet();
         }
     }
 
@@ -1829,6 +2252,7 @@ impl AppState {
         }) {
             self.main.selected_host = None;
         }
+        self.persist_workspace_quiet();
     }
 
     /// Recursively collect a folder and all its descendants.
@@ -1854,6 +2278,7 @@ impl AppState {
         }
         if let Some(h) = self.main.hosts.iter_mut().find(|h| h.id == host_id) {
             h.folder_id = folder_id;
+            self.persist_workspace_quiet();
         }
     }
 
@@ -1877,6 +2302,7 @@ impl AppState {
         }
         if let Some(f) = self.main.folders.iter_mut().find(|f| f.id == folder_id) {
             f.parent_id = target;
+            self.persist_workspace_quiet();
         }
     }
 
@@ -1910,6 +2336,7 @@ impl AppState {
             // Adjust target index if source was before target
             let insert_idx = if src_idx < target_idx { target_idx - 1 } else { target_idx };
             self.main.hosts.insert(insert_idx, host);
+            self.persist_workspace_quiet();
         } else {
             // Different folders: move source to target's folder
             self.move_host_to_folder(src_id, target_folder);
@@ -1960,28 +2387,31 @@ impl AppState {
         username_host: String,
         source_target: Option<SshTarget>,
     ) -> TabId {
-        let palette = theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true);
+        let palette = self.resolve_palette();
         let cols = target.cols as u16;
         let lines = target.rows as u16;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let mut term = TermHandle::ssh(
+            target,
+            palette.text,
+            palette.bg,
+            &self.settings.font_family,
+            self.settings.scrollback_lines,
+            &self.waker_slot,
+        );
+        apply_term_style(&mut term, &self.settings, &palette);
         let tab = TabState {
             id,
             title,
             conn: ConnectionStatus::Connecting,
-            term: TermHandle::ssh(
-                target,
-                palette.text,
-                palette.bg,
-                &self.settings.font_family,
-                self.settings.scrollback_lines,
-                &self.waker_slot,
-            ),
+            term,
             term_right: None,
             conn_right: None,
             sftp: TabSftpState::default(),
             sftp_enabled: self.main.sftp.open,
             split: false,
+            focus_right: false,
             cols,
             lines,
             zmodem: ZmodemState::Idle,
@@ -2007,7 +2437,7 @@ impl AppState {
     /// Opens a local/offline terminal tab pre-fed with bytes (no SSH spawned). Used for previews,
     /// deterministic scenes and VT-level tests.
     pub fn open_offline_tab(&mut self, title: &str, target_label: &str, feed: &[u8]) -> TabId {
-        let palette = theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true);
+        let palette = self.resolve_palette();
         let (cols, lines) = self.term_viewport_cells;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -2019,6 +2449,7 @@ impl AppState {
             &self.settings.font_family,
             self.settings.scrollback_lines,
         );
+        apply_term_style(&mut term, &self.settings, &palette);
         term.feed(feed);
         let username_host = target_label
             .split(':')
@@ -2035,6 +2466,7 @@ impl AppState {
             sftp: TabSftpState::default(),
             sftp_enabled: self.main.sftp.open,
             split: false,
+            focus_right: false,
             cols,
             lines,
             zmodem: ZmodemState::Idle,
@@ -2057,11 +2489,11 @@ impl AppState {
 
     /// Opens a local shell tab (PowerShell/cmd on Windows, bash/zsh on Unix).
     pub fn open_local_shell_tab(&mut self) -> Result<TabId, String> {
-        let palette = theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true);
+        let palette = self.resolve_palette();
         let (cols, lines) = self.term_viewport_cells;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let term = TermHandle::local_shell(
+        let mut term = TermHandle::local_shell(
             cols,
             lines,
             palette.text,
@@ -2069,6 +2501,7 @@ impl AppState {
             &self.settings.font_family,
             self.settings.scrollback_lines,
         )?;
+        apply_term_style(&mut term, &self.settings, &palette);
         let username_host = "local".to_string();
         self.main.tabs.push(TabState {
             id,
@@ -2080,6 +2513,7 @@ impl AppState {
             sftp: TabSftpState::default(),
             sftp_enabled: false,
             split: false,
+            focus_right: false,
             cols,
             lines,
             zmodem: ZmodemState::Idle,
@@ -2133,10 +2567,10 @@ impl AppState {
             let title = self.main.tabs[idx].title.clone();
             let label = self.main.tabs[idx].target_label.clone();
             let user_host = self.main.tabs[idx].username_host.clone();
-            let palette = theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true);
+            let palette = self.resolve_palette();
             let id = self.next_tab_id;
             self.next_tab_id += 1;
-            let term = TermHandle::from_session(
+            let mut term = TermHandle::from_session(
                 new_session,
                 cols,
                 lines,
@@ -2146,6 +2580,7 @@ impl AppState {
                 self.settings.scrollback_lines,
                 &self.waker_slot,
             );
+            apply_term_style(&mut term, &self.settings, &palette);
             self.main.tabs.push(TabState {
                 id,
                 title,
@@ -2156,6 +2591,7 @@ impl AppState {
                 sftp: TabSftpState::default(),
                 sftp_enabled: self.main.sftp.open,
                 split: false,
+                focus_right: false,
                 cols,
                 lines,
                 zmodem: ZmodemState::Idle,
@@ -2204,10 +2640,14 @@ impl AppState {
         };
         let (cols, lines) = self.term_viewport_cells;
         if self.main.tabs[tab_idx].split {
-            // Already split; toggle off
+            // Already split; toggle off and restore the left pane to the full viewport.
             self.main.tabs[tab_idx].split = false;
+            self.main.tabs[tab_idx].focus_right = false;
             self.main.tabs[tab_idx].term_right = None;
             self.main.tabs[tab_idx].conn_right = None;
+            self.main.tabs[tab_idx].cols = cols;
+            self.main.tabs[tab_idx].lines = lines;
+            self.main.tabs[tab_idx].term.resize(cols, lines);
             return;
         }
         let has_session = self.main.tabs[tab_idx].term.session.is_some();
@@ -2215,29 +2655,30 @@ impl AppState {
             return;
         }
         let session = self.main.tabs[tab_idx].term.session.as_ref().unwrap();
-        match crate::transport::spawn_channel_clone(&session, cols as u32, lines as u32) {
-            Some(new_session) => {
-                let palette = theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true);
-                let right_term = TermHandle::from_session(
-                    new_session,
-                    cols,
-                    lines,
-                    palette.text,
-                    palette.bg,
-                    &self.settings.font_family,
-                    self.settings.scrollback_lines,
-                    &self.waker_slot,
-                );
-                self.main.tabs[tab_idx].term_right = Some(right_term);
-                self.main.tabs[tab_idx].conn_right = Some(ConnectionStatus::Connecting);
-                self.main.tabs[tab_idx].split = true;
-            }
-            None => {}
+        if let Some(new_session) =
+            crate::transport::spawn_channel_clone(session, cols as u32, lines as u32)
+        {
+            let palette = self.resolve_palette();
+            let mut right_term = TermHandle::from_session(
+                new_session,
+                cols,
+                lines,
+                palette.text,
+                palette.bg,
+                &self.settings.font_family,
+                self.settings.scrollback_lines,
+                &self.waker_slot,
+            );
+            apply_term_style(&mut right_term, &self.settings, &palette);
+            self.main.tabs[tab_idx].term_right = Some(right_term);
+            self.main.tabs[tab_idx].conn_right = Some(ConnectionStatus::Connecting);
+            self.main.tabs[tab_idx].split = true;
+            self.main.tabs[tab_idx].focus_right = false;
         }
     }
 
     pub fn selection_bg_color(&self) -> Color {
-        theme::Palette::resolve(self.main.theme, self.settings.color_scheme, true)
+        self.resolve_palette()
             .accent
             .alpha(0.28)
     }
@@ -2246,7 +2687,7 @@ impl AppState {
         let sel = self.selection_bg_color();
         if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.sel_all = true;
-            tab.term.set_selection_highlight(Some(sel));
+            tab.focused_term_mut().set_selection_highlight(Some(sel));
             return true;
         }
         false
@@ -2256,19 +2697,33 @@ impl AppState {
         if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.sel_all = false;
             tab.term.clear_selection();
+            if let Some(right) = &mut tab.term_right {
+                right.clear_selection();
+            }
         }
     }
 
     /// Copies selected text on the given tab into the OS clipboard. Returns the copied text
-    /// (empty string when nothing is selected).
+    /// (empty string when nothing is selected). Supports both select-all and mouse selections.
     pub fn copy_tab_selection(&mut self, tab_id: TabId, tx: &mut Tx) -> String {
         let text = self
             .main
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .filter(|t| t.sel_all)
-            .map(|t| t.term.text_lines.join("\n").trim_matches('\n').to_string())
+            .and_then(|t| {
+                if t.sel_all {
+                    Some(
+                        t.focused_term()
+                            .text_lines
+                            .join("\n")
+                            .trim_matches('\n')
+                            .to_string(),
+                    )
+                } else {
+                    t.focused_term().selection_text()
+                }
+            })
             .filter(|s| !s.is_empty());
         match text {
             Some(s) => {
@@ -2286,8 +2741,124 @@ impl AppState {
         if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.sel_all = false;
             tab.term.clear_selection();
-            tab.term.send_input(text.as_bytes().to_vec());
+            if let Some(right) = &mut tab.term_right {
+                right.clear_selection();
+            }
+            let term = tab.focused_term_mut();
+            term.scroll_to_bottom();
+            term.send_input(text.as_bytes().to_vec());
         }
+    }
+
+    /// Sends keyboard/input bytes to the active tab's focused pane, clearing any selection and
+    /// returning the viewport to the live prompt first.
+    pub fn send_active_input(&mut self, bytes: Vec<u8>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let has_sel = tab.sel_all || tab.focused_term().has_pointer_selection();
+        if has_sel {
+            tab.sel_all = false;
+            tab.term.clear_selection();
+            if let Some(right) = &mut tab.term_right {
+                right.clear_selection();
+            }
+        }
+        let term = tab.focused_term_mut();
+        term.scroll_to_bottom();
+        term.send_input(bytes);
+    }
+
+    /// Begins a pointer selection in a pane of the given tab (row/col are viewport cells).
+    pub fn begin_terminal_selection(
+        &mut self,
+        tab_id: TabId,
+        right: bool,
+        row: u16,
+        col: u16,
+    ) {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.set_focus_right(right);
+        tab.sel_all = false;
+        tab.term.clear_selection();
+        if let Some(other) = &mut tab.term_right {
+            other.clear_selection();
+        }
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        if let Some(term) = term {
+            term.begin_pointer_selection(row, col);
+        }
+    }
+
+    pub fn update_terminal_selection(
+        &mut self,
+        tab_id: TabId,
+        right: bool,
+        row: u16,
+        col: u16,
+    ) -> bool {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        term.is_some_and(|t| t.update_pointer_selection(row, col))
+    }
+
+    pub fn finish_terminal_selection(
+        &mut self,
+        tab_id: TabId,
+        right: bool,
+        row: u16,
+        col: u16,
+    ) -> bool {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        term.is_some_and(|t| t.finish_pointer_selection(row, col))
+    }
+
+    /// Scrolls one pane's viewport history (positive = older lines).
+    pub fn scroll_pane(&mut self, tab_id: TabId, right: bool, delta: i32) -> bool {
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let term = if right {
+            tab.term_right.as_mut()
+        } else {
+            Some(&mut tab.term)
+        };
+        term.is_some_and(|t| t.scroll_lines(delta))
+    }
+
+    /// Switches keyboard focus between left/right panes of the active split tab.
+    pub fn toggle_split_focus(&mut self) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if !tab.split || tab.term_right.is_none() {
+            return false;
+        }
+        let new_right = !tab.focus_right;
+        tab.set_focus_right(new_right);
+        if let Some(q) = tab.search_query.clone() {
+            tab.start_search(q);
+        }
+        true
     }
 
     /// Reads the OS clipboard asynchronously via Rune and pastes into the given tab's PTY.
@@ -2298,47 +2869,176 @@ impl AppState {
         });
     }
 
-    /// Updates terminal character dimensions (from window/panel layout) for all open tabs,
+    /// Updates terminal character dimensions (from window/panel layout) for all non-split tabs,
     /// resizing both the local VT emulator and the remote PTY (`window-change`).
     pub fn apply_viewport_cells(&mut self, cols: u16, lines: u16) -> bool {
         let cols = cols.clamp(20, 500);
         let lines = lines.clamp(5, 200);
-        if self.term_viewport_cells == (cols, lines) {
-            return false;
-        }
+        let mut changed = self.term_viewport_cells != (cols, lines);
         self.term_viewport_cells = (cols, lines);
         for tab in &mut self.main.tabs {
+            if tab.split {
+                continue;
+            }
+            if tab.cols != cols
+                || tab.lines != lines
+                || tab.term.vt.cols() != cols
+                || tab.term.vt.lines() != lines
+            {
+                tab.cols = cols;
+                tab.lines = lines;
+                tab.term.resize(cols, lines);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Resizes one pane of a split tab to its measured pane size.
+    pub fn apply_split_pane_cells(
+        &mut self,
+        tab_id: TabId,
+        right: bool,
+        cols: u16,
+        lines: u16,
+    ) -> bool {
+        let cols = cols.clamp(20, 500);
+        let lines = lines.clamp(5, 200);
+        let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        if right {
+            let Some(term) = tab.term_right.as_mut() else {
+                return false;
+            };
+            if term.vt.cols() == cols && term.vt.lines() == lines {
+                return false;
+            }
+            term.resize(cols, lines);
+            true
+        } else {
+            if tab.cols == cols
+                && tab.lines == lines
+                && tab.term.vt.cols() == cols
+                && tab.term.vt.lines() == lines
+            {
+                return false;
+            }
             tab.cols = cols;
             tab.lines = lines;
             tab.term.resize(cols, lines);
+            true
         }
-        true
     }
 
     pub fn validate_and_build_host(&mut self) -> Option<HostEntry> {
+        let editing = self.new_conn.as_ref()?.editing;
         let form = self.new_conn.as_mut()?;
         if !form.validate() {
             return None;
         }
-        let id = self.next_host_id;
-        self.next_host_id += 1;
+        let id = match editing {
+            Some(id) => id,
+            None => {
+                let id = self.next_host_id;
+                self.next_host_id += 1;
+                id
+            }
+        };
         form.to_host_entry(id)
     }
 
     pub fn save_new_connection(&mut self, connect: bool) -> bool {
+        let editing = self.new_conn.as_ref().and_then(|f| f.editing);
         let Some(host) = self.validate_and_build_host() else {
             return false;
         };
         let host_id = host.id;
-        self.main.hosts.insert(0, host);
+        if let Some(id) = editing {
+            if let Some(existing) = self.main.hosts.iter_mut().find(|h| h.id == id) {
+                let folder_id = existing.folder_id;
+                let favorite = existing.favorite;
+                let recent = existing.recent;
+                let status = existing.status;
+                let open_tab = existing.open_tab;
+                *existing = HostEntry {
+                    folder_id,
+                    favorite,
+                    recent,
+                    status,
+                    open_tab,
+                    ..host
+                };
+            } else {
+                self.main.hosts.insert(0, host);
+            }
+        } else {
+            self.main.hosts.insert(0, host);
+        }
         if let Some(form) = &mut self.new_conn {
             form.mark_saved();
         }
         self.new_conn = None;
+        self.persist_workspace_quiet();
         if connect {
             self.connect_host(host_id);
         }
         true
+    }
+
+    /// Imports concrete hosts from OpenSSH config text, skipping duplicates. Persists the
+    /// workspace and returns how many new hosts were added.
+    pub fn import_ssh_config_text(&mut self, text: &str) -> usize {
+        let parsed = crate::ssh_config::parse_ssh_config(text);
+        let mut added = 0usize;
+        for h in parsed {
+            let duplicate = self.main.hosts.iter().any(|existing| {
+                existing.host == h.host
+                    && existing.port == h.port
+                    && existing.username == h.user
+            });
+            if duplicate {
+                continue;
+            }
+            let id = self.next_host_id;
+            self.next_host_id += 1;
+            let jump = h
+                .proxy_jump
+                .as_deref()
+                .and_then(|spec| parse_jump_spec(spec, &h.user, ""));
+            let (auth, key_path) = match h.identity_file {
+                Some(path) => (AuthMethod::PrivateKey, path),
+                None => (AuthMethod::Agent, String::new()),
+            };
+            self.main.hosts.push(HostEntry {
+                id,
+                name: h.alias,
+                host: h.host,
+                port: h.port,
+                username: h.user,
+                auth,
+                key_path,
+                jump,
+                ..HostEntry::default()
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.persist_workspace_quiet();
+        }
+        added
+    }
+
+    /// Imports hosts from the user's `~/.ssh/config`.
+    pub fn import_ssh_config(&mut self) -> Result<usize, String> {
+        let path = crate::ssh_config::default_config_path()
+            .ok_or_else(|| "无法确定用户主目录".to_string())?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+        if crate::ssh_config::parse_ssh_config(&text).is_empty() {
+            return Err(format!("{} 中没有可导入的 Host 配置", path.display()));
+        }
+        Ok(self.import_ssh_config_text(&text))
     }
 
     pub fn test_new_connection(&mut self) {
@@ -2839,9 +3539,11 @@ impl AppState {
         let mut sftp_events: Vec<(TabId, SftpEvent)> = Vec::new();
         let mut zm_events: Vec<(TabId, ZmTransportEvent)> = Vec::new();
         for tab in &mut self.main.tabs {
+            let mut pane_output = false;
             let mut conn = tab.conn.clone();
             if tab.term.pump(&mut conn) {
                 changed = true;
+                pane_output = true;
             }
             // Scan terminal output for trigger matches.
             if !tab.term.text_lines.is_empty() {
@@ -2870,6 +3572,7 @@ impl AppState {
                 let mut right_conn = tab.conn_right.clone().unwrap_or(ConnectionStatus::Disconnected);
                 if right.pump(&mut right_conn) {
                     changed = true;
+                    pane_output = true;
                 }
                 for ev in right.drain_sftp() {
                     sftp_events.push((tab.id, ev));
@@ -2965,6 +3668,9 @@ impl AppState {
                         changed = true;
                     }
                 }
+            }
+            if pane_output {
+                tab.refresh_search_after_output();
             }
             if let Some((_, hid)) = host_map.iter().find(|(tid, _)| *tid == tab.id) {
                 let new_status = match tab.conn {
@@ -3228,5 +3934,234 @@ mod tests {
             },
         );
         assert_eq!(s.active_tab().unwrap().zmodem, ZmodemState::Offering);
+    }
+
+    fn fresh_state(name: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!(
+            "zzzterm-model-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SettingsState::set_config_dir_override(Some(dir));
+        AppState::new()
+    }
+
+    #[test]
+    fn host_edit_updates_in_place_and_persists() {
+        let mut s = fresh_state("host-edit");
+        let initial_count = s.main.hosts.len();
+        let hid = s.main.hosts[0].id;
+        s.move_host_to_folder(hid, Some(1000));
+        s.open_edit_connection(hid);
+        {
+            let f = s.new_conn.as_mut().unwrap();
+            assert_eq!(f.editing, Some(hid));
+            f.name = TextEdit::new("edited-name");
+            f.host = TextEdit::new("192.0.2.55");
+            f.port = TextEdit::new("2200");
+            f.username = TextEdit::new("ops");
+            f.password = TextEdit::new("pw");
+            f.auth = AuthMethod::Password;
+            f.startup_command = TextEdit::new("tmux");
+            f.accept_unknown_host = false;
+            f.keepalive = false;
+        }
+        assert!(s.save_new_connection(false));
+        assert!(s.new_conn.is_none());
+        assert_eq!(s.main.hosts.len(), initial_count, "edit must not add a host");
+        let h = s.main.hosts.iter().find(|h| h.id == hid).unwrap();
+        assert_eq!(h.name, "edited-name");
+        assert_eq!(h.host, "192.0.2.55");
+        assert_eq!(h.port, 2200);
+        assert_eq!(h.auth, AuthMethod::Password);
+        assert_eq!(h.folder_id, Some(1000), "folder membership is preserved");
+        assert!(!h.keepalive);
+        assert!(!h.accept_unknown_host);
+        assert_eq!(h.startup_command, "tmux");
+        let target = h.to_target(80, 24);
+        assert_eq!(target.keepalive_secs, None);
+        assert_eq!(target.host_key_policy, HostKeyPolicy::Strict);
+        assert_eq!(target.startup_command.as_deref(), Some("tmux"));
+
+        let reloaded = AppState::new();
+        assert_eq!(reloaded.main.hosts.len(), initial_count);
+        let h2 = reloaded
+            .main
+            .hosts
+            .iter()
+            .find(|h| h.id == hid)
+            .expect("edited host persisted");
+        assert_eq!(h2.host, "192.0.2.55");
+        assert_eq!(h2.folder_id, Some(1000));
+        assert_eq!(h2.startup_command, "tmux");
+        assert!(!h2.accept_unknown_host);
+    }
+
+    #[test]
+    fn folder_prompts_create_rename_and_persist() {
+        let mut s = fresh_state("folders");
+        s.open_new_folder(None);
+        assert!(s.prompt.is_some());
+        assert!(!s.confirm_prompt(), "empty name must be rejected");
+        assert!(s.prompt.is_some());
+        assert!(s.prompt.as_ref().unwrap().error.is_some());
+        s.prompt.as_mut().unwrap().edit = TextEdit::new("运维");
+        assert!(s.confirm_prompt());
+        assert!(s.prompt.is_none());
+        let fid = s
+            .main
+            .folders
+            .iter()
+            .find(|f| f.name == "运维")
+            .expect("folder created")
+            .id;
+        assert!(fid >= 1002, "new folder id must not collide with seeds");
+
+        s.open_new_folder(Some(fid));
+        s.prompt.as_mut().unwrap().edit = TextEdit::new("数据库");
+        assert!(s.confirm_prompt());
+        let child = s.main.folders.iter().find(|f| f.name == "数据库").unwrap();
+        assert_eq!(child.parent_id, Some(fid));
+        let child_id = child.id;
+
+        s.open_rename_folder(fid);
+        s.prompt.as_mut().unwrap().edit = TextEdit::new("生产运维");
+        assert!(s.confirm_prompt());
+        assert!(s.main.folders.iter().any(|f| f.name == "生产运维"));
+
+        // Delete parent moves children up to root rather than deleting hosts.
+        s.delete_folder(fid);
+        assert!(!s.main.folders.iter().any(|f| f.id == fid));
+        assert!(!s.main.folders.iter().any(|f| f.id == child_id));
+
+        let reloaded = AppState::new();
+        assert!(!reloaded.main.folders.iter().any(|f| f.name == "生产运维"));
+        assert!(!reloaded.main.folders.iter().any(|f| f.id == fid));
+    }
+
+    #[test]
+    fn import_ssh_config_dedupes_and_persists() {
+        let mut s = fresh_state("import");
+        let text = "Host alpha\n  HostName 192.0.2.1\n  User u\n  Port 2200\n  IdentityFile /k\n\
+                    Host beta\n  HostName 192.0.2.2\n  ProxyJump jump@192.0.2.3:2222\n\
+                    Host *\n  User ignored\n";
+        assert_eq!(s.import_ssh_config_text(text), 2);
+        let alpha = s.main.hosts.iter().find(|h| h.name == "alpha").unwrap();
+        assert_eq!(alpha.host, "192.0.2.1");
+        assert_eq!(alpha.port, 2200);
+        assert_eq!(alpha.username, "u");
+        assert_eq!(alpha.auth, AuthMethod::PrivateKey);
+        assert_eq!(alpha.key_path, "/k");
+        let beta = s.main.hosts.iter().find(|h| h.name == "beta").unwrap();
+        assert_eq!(beta.auth, AuthMethod::Agent);
+        let jump = beta.jump.as_ref().expect("proxy jump imported");
+        assert_eq!(jump.host, "192.0.2.3");
+        assert_eq!(jump.port, 2222);
+        assert_eq!(jump.username, "jump");
+        assert_eq!(s.import_ssh_config_text(text), 0, "duplicates are skipped");
+
+        let reloaded = AppState::new();
+        assert!(reloaded.main.hosts.iter().any(|h| h.name == "alpha"));
+        assert!(reloaded.main.hosts.iter().any(|h| h.name == "beta"));
+    }
+
+    fn offline_term(feed: &[u8]) -> TermHandle {
+        let mut t = TermHandle::offline(
+            80,
+            24,
+            Color::srgb(0xffffff),
+            Color::srgb(0x000000),
+            "monospace",
+            500,
+        );
+        t.feed(feed);
+        t
+    }
+
+    #[test]
+    fn split_pane_focus_routes_search_and_resize() {
+        let mut s = fresh_state("split-focus");
+        let tab = TabState {
+            id: 1,
+            title: "split".into(),
+            conn: ConnectionStatus::Disconnected,
+            term: offline_term(b"left only\r\n"),
+            term_right: Some(offline_term(b"right text\r\n")),
+            conn_right: None,
+            sftp: TabSftpState::default(),
+            sftp_enabled: false,
+            split: true,
+            focus_right: false,
+            cols: 80,
+            lines: 24,
+            zmodem: ZmodemState::Idle,
+            zmodem_detail: String::new(),
+            zmodem_speed: String::new(),
+            zmodem_notice: None,
+            zm_cfg_sent: None,
+            target_label: "test".into(),
+            username_host: "test".into(),
+            source_target: None,
+            sel_all: false,
+            search_query: None,
+            search_matches: Vec::new(),
+            search_current: 0,
+            triggers: crate::trigger::TriggerEngine::default(),
+        };
+        s.main.tabs.push(tab);
+        s.main.active_tab = Some(1);
+
+        assert!(s.active_tab().unwrap().focused_term().text_lines.iter().any(|l| l.contains("left only")));
+        assert!(s.toggle_split_focus());
+        assert!(s.active_tab().unwrap().focus_right);
+        assert!(s.active_tab().unwrap().focused_term().text_lines.iter().any(|l| l.contains("right text")));
+        assert!(s.toggle_split_focus());
+        assert!(!s.active_tab().unwrap().focus_right);
+
+        // Pane resize targets the requested pane only.
+        assert!(s.apply_split_pane_cells(1, true, 40, 12));
+        {
+            let t = s.active_tab().unwrap();
+            assert_eq!(t.term.vt.cols(), 80);
+            assert_eq!(t.term_right.as_ref().unwrap().vt.cols(), 40);
+            assert_eq!(t.term_right.as_ref().unwrap().vt.lines(), 12);
+        }
+        assert!(s.apply_split_pane_cells(1, false, 90, 20));
+        assert_eq!(s.active_tab().unwrap().term.vt.cols(), 90);
+
+        // Search follows the focused pane.
+        s.active_tab_mut().unwrap().set_focus_right(true);
+        s.active_tab_mut().unwrap().start_search("right".into());
+        assert_eq!(s.active_tab().unwrap().search_matches.len(), 1);
+        s.active_tab_mut().unwrap().set_focus_right(false);
+        s.active_tab_mut().unwrap().start_search("left".into());
+        assert_eq!(s.active_tab().unwrap().search_matches.len(), 1);
+        let left_hit = s.active_tab().unwrap().search_matches[0];
+        assert_eq!((left_hit.line, left_hit.col, left_hit.len), (0, 0, 4));
+    }
+
+    #[test]
+    fn scroll_and_return_to_bottom_on_input() {
+        let mut s = fresh_state("scroll");
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!("row-{i:03}\r\n"));
+        }
+        let id = s.open_offline_tab("scroll", "test", text.as_bytes());
+        assert_eq!(s.active_tab().unwrap().term.vt.display_offset(), 0);
+        assert!(s.scroll_pane(id, false, 5));
+        assert_eq!(s.active_tab().unwrap().term.vt.display_offset(), 5);
+        assert!(!s.scroll_pane(id, true, 3), "no right pane");
+        s.send_active_input(b"x".to_vec());
+        assert_eq!(
+            s.active_tab().unwrap().term.vt.display_offset(),
+            0,
+            "typing returns the viewport to the live prompt"
+        );
     }
 }

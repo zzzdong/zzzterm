@@ -6,6 +6,7 @@
 
 pub mod keys;
 pub mod new_conn;
+pub mod prompt;
 pub mod settings;
 pub mod shell;
 
@@ -51,6 +52,19 @@ pub fn palette_items(s: &AppState) -> Vec<PaletteItem> {
         PaletteItem::new("cmd:toggle-sidebar", "切换侧栏显示", "视图")
             .keys(&[shell::PRIMARY_LABEL, "B"]),
         PaletteItem::new("cmd:toggle-sftp", "切换 SFTP 面板", "视图"),
+        PaletteItem::new("cmd:local-shell", "新建本地终端", "操作")
+            .icon(&icons::TERMINAL),
+        PaletteItem::new("cmd:split", "切换当前标签分屏", "视图")
+            .icon(&icons::SPLIT),
+        PaletteItem::new("cmd:split-focus", "切换分屏焦点", "视图"),
+        PaletteItem::new("cmd:search", "在当前终端中查找", "操作")
+            .keys(&[shell::PRIMARY_LABEL, "F"]),
+        PaletteItem::new("cmd:new-folder", "新建文件夹", "主机")
+            .icon(&icons::FOLDER),
+        PaletteItem::new("cmd:import-ssh-config", "从 ~/.ssh/config 导入主机", "主机")
+            .icon(&icons::SERVER),
+        PaletteItem::new("cmd:close-tab", "关闭当前标签页", "操作")
+            .keys(&[shell::PRIMARY_LABEL, "W"]),
     ]);
     items
 }
@@ -69,6 +83,47 @@ fn palette_run(s: &mut AppState, id: &str, tx: &mut Tx) {
             "cmd:density-compact" => s.settings.density = theme::density_from_index(0),
             "cmd:density-standard" => s.settings.density = theme::density_from_index(1),
             "cmd:density-workspace" => s.settings.density = theme::density_from_index(2),
+            "cmd:local-shell" => {
+                if let Err(e) = s.open_local_shell_tab() {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::danger("本地终端启动失败").description(e),
+                        tx,
+                    );
+                }
+            }
+            "cmd:split" => s.split_active_tab(),
+            "cmd:split-focus" => {
+                s.toggle_split_focus();
+            }
+            "cmd:search" => {
+                s.clear_active_search();
+                s.search_open = true;
+                s.search_edit = TextEdit::new("");
+            }
+            "cmd:new-folder" => s.open_new_folder(None),
+            "cmd:import-ssh-config" => match s.import_ssh_config() {
+                Ok(0) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::warning("没有新主机可导入")
+                            .description("~/.ssh/config 中的主机已全部存在于列表中"),
+                        tx,
+                    );
+                }
+                Ok(n) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::success(format!("已导入 {n} 台主机"))
+                            .description("来源：~/.ssh/config"),
+                        tx,
+                    );
+                }
+                Err(e) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::danger("导入 SSH 配置失败").description(e),
+                        tx,
+                    );
+                }
+            },
+            "cmd:close-tab" => s.close_active_tab(),
             "cmd:toggle-sidebar" => s.main.sidebar_open = !s.main.sidebar_open,
             "cmd:toggle-sftp" => s.main.sftp.open = !s.main.sftp.open,
             _ => {}
@@ -94,7 +149,7 @@ fn key_ch(ev: &KeyEvent) -> Option<char> {
 }
 
 fn handle_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if popup_menu_is_open(s) {
+    if popup_menu_is_open(s) || s.prompt.is_some() {
         return false;
     }
     let is_shortcut = ev.is_command('k')
@@ -169,7 +224,7 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
     if handle_shortcut(s, ev, tx) {
         return true;
     }
-    if s.new_conn.is_some() || s.settings_open || s.palette.is_open() {
+    if s.new_conn.is_some() || s.settings_open || s.palette.is_open() || s.prompt.is_some() {
         return false;
     }
     // Terminal clipboard / select-all shortcuts: Ctrl+Shift+A/C/V (and Cmd+C/V on macOS).
@@ -202,6 +257,14 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
             _ => {}
         }
     }
+    // Ctrl+Shift+Left/Right switches split-pane focus.
+    if (ev.mods.ctrl && ev.mods.shift && !ev.mods.alt)
+        && matches!(ev.key, Key::Left | Key::Right)
+        && s.toggle_split_focus()
+    {
+        tx.instant();
+        return true;
+    }
     // Ctrl+F: open terminal search.
     let is_ctrl_f = (ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && !cfg!(target_os = "macos"))
         || (cfg!(target_os = "macos")
@@ -209,46 +272,29 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
             && !ev.mods.ctrl
             && !ev.mods.shift
             && !ev.mods.alt);
-    if is_ctrl_f {
-        if let Some(ch) = key_ch(ev) {
-            if ch.to_ascii_lowercase() == 'f' {
-                if let Some(tab_id) = s.main.active_tab {
-                    s.main.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
-                        t.clear_search();
-                        tx.instant();
-                    });
-                    s.search_open = true;
-                    s.search_edit = TextEdit::new("");
-                    tx.instant();
-                    return true;
-                }
-            }
-        }
+    if is_ctrl_f
+        && key_ch(ev).is_some_and(|ch| ch.eq_ignore_ascii_case(&'f'))
+        && s.main.active_tab.is_some()
+    {
+        s.clear_active_search();
+        s.search_open = true;
+        s.search_edit = TextEdit::new("");
+        tx.instant();
+        return true;
     }
     // Close search overlay on Esc.
     if s.search_open && matches!(ev.key, Key::Escape) {
         s.search_open = false;
-        if let Some(tab_id) = s.main.active_tab {
-            if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.clear_search();
-            }
-        }
+        s.clear_active_search();
         tx.instant();
         return true;
     }
     let Some(tab) = s.active_tab() else {
         return false;
     };
-    let app_cursor = tab.term.app_cursor;
+    let app_cursor = tab.focused_term().app_cursor;
     if let Some(bytes) = key_to_bytes(ev, app_cursor) {
-        let sel_on = tab.sel_all;
-        if let Some(t) = s.active_tab_mut() {
-            if sel_on {
-                t.sel_all = false;
-                t.term.clear_selection();
-            }
-            t.term.send_input(bytes);
-        }
+        s.send_active_input(bytes);
         tx.instant();
         return true;
     }
@@ -256,6 +302,9 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
 }
 
 fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.prompt.is_some() {
+        return false;
+    }
     if handle_shortcut(s, ev, tx) {
         return true;
     }
@@ -328,6 +377,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     new_conn::mount(s, p, pal, &mut layer);
     settings::mount(s, p, pal, &mut layer);
+    prompt::mount(s, p, pal, &mut layer);
 
     if let Some(req) = s.open_menu.as_ref().filter(|r| r.is_open()) {
         rune_kit::Menu::from_popup_menu(
@@ -354,13 +404,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     ToastOverlay::new(&s.toasts, |s: &mut AppState| &mut s.toasts).mount(p, cx, &mut layer);
 
     // Terminal search overlay (Ctrl+F / Esc to close).
-    if s.search_open {
-        let tab = s.active_tab().unwrap();
+    if s.search_open
+        && let Some(tab) = s.active_tab()
+    {
         let match_count = tab.search_matches.len();
         let current = tab.search_current;
         let search_overlay = col()
             .key("terminal-search-overlay")
-            .w_full()
+            .pin(None, Some(46.0), Some(20.0), None)
+            .w(380.0)
             .min_w(0.0)
             .px(12.0)
             .py(8.0)
@@ -385,17 +437,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             .width(None)
                             .on_edit(|s: &mut AppState| {
                                 let q = s.search_edit.text.clone();
-                                if let Some(tab_id) = s.main.active_tab {
-                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
-                                    {
-                                        if q.is_empty() {
-                                            tab.clear_search();
-                                        } else {
-                                            tab.start_search(q);
-                                        }
-                                    }
-                                }
+                                s.search_active(q);
                                 &mut s.search_edit
+                            })
+                            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+                                match ev.key {
+                                    Key::Enter => {
+                                        s.search_step(!ev.mods.shift);
+                                        tx.instant();
+                                        true
+                                    }
+                                    Key::Escape => {
+                                        s.search_open = false;
+                                        s.clear_active_search();
+                                        tx.instant();
+                                        true
+                                    }
+                                    _ => false,
+                                }
                             })
                             .build(p.k),
                     )
@@ -418,12 +477,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         Button::new("↑ 上一个")
                             .key("search-prev")
                             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                                if let Some(tab_id) = s.main.active_tab {
-                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
-                                    {
-                                        tab.find_previous();
-                                    }
-                                }
+                                s.search_step(false);
                                 tx.instant();
                             })
                             .build(p),
@@ -432,12 +486,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         Button::new("下一个 ↓")
                             .key("search-next")
                             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                                if let Some(tab_id) = s.main.active_tab {
-                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
-                                    {
-                                        tab.find_next();
-                                    }
-                                }
+                                s.search_step(true);
                                 tx.instant();
                             })
                             .build(p),
@@ -447,12 +496,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             .key("search-close")
                             .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 s.search_open = false;
-                                if let Some(tab_id) = s.main.active_tab {
-                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
-                                    {
-                                        tab.clear_search();
-                                    }
-                                }
+                                s.clear_active_search();
                                 tx.instant();
                             })
                             .build(p),

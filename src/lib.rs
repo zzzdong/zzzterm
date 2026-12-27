@@ -2,6 +2,8 @@ pub mod headless;
 pub mod known_hosts;
 pub mod local_shell;
 pub mod model;
+pub mod ssh_config;
+pub mod store;
 pub mod theme;
 pub mod trigger;
 pub mod transport;

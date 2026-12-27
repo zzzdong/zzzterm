@@ -13,7 +13,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::{
     AppState, ConnectionStatus, DragItem, DragTarget, FileKind, FolderEntry, HostEntry,
-    HostStatus, TransferState, TransferStatus, ZmodemState, sftp_breadcrumbs,
+    HostStatus, TabId, TransferState, TransferStatus, ZmodemState, sftp_breadcrumbs,
 };
 use crate::theme::{self, Palette};
 use rune::{DragPayload, PayloadHover, PayloadHoverPhase, PointerEvent};
@@ -49,6 +49,9 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
                 .icon(&icons::PLUS)
                 .shortcut(&[sc, "T"])
                 .into(),
+            MenuItem::new("import-ssh-config", "导入 ~/.ssh/config 主机…")
+                .icon(&icons::SERVER)
+                .into(),
             MenuItem::new("open-settings", "设置…")
                 .icon(&icons::SETTINGS_GEAR)
                 .shortcut(&[sc, ","])
@@ -72,6 +75,14 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
                 .into(),
             MenuItem::new("toggle-sftp", "显示/隐藏 SFTP 面板")
                 .checked(s.main.sftp.open)
+                .into(),
+            MenuItem::new("toggle-split", "切换当前标签分屏")
+                .checked(s.active_tab().is_some_and(|t| t.split))
+                .into(),
+            MenuItem::new("toggle-split-focus", "切换分屏焦点")
+                .into(),
+            MenuItem::new("open-search", "终端查找…")
+                .shortcut(&[sc, "F"])
                 .into(),
             MenuItem::new("toggle-statusbar", "显示状态栏")
                 .checked(s.settings.show_status_bar)
@@ -105,11 +116,44 @@ fn menu_entries(index: usize, s: &AppState) -> Vec<MenuEntry> {
 fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
     match id {
         "new-connection" => s.open_new_connection(),
+        "import-ssh-config" => match s.import_ssh_config() {
+            Ok(n) if n > 0 => {
+                s.toasts.push(
+                    anomaly_rune_ui::Toast::success(format!("已导入 {n} 台主机"))
+                        .description("来源：~/.ssh/config"),
+                    tx,
+                );
+            }
+            Ok(_) => {
+                s.toasts.push(
+                    anomaly_rune_ui::Toast::warning("没有新主机可导入")
+                        .description("~/.ssh/config 中的主机已全部存在"),
+                    tx,
+                );
+            }
+            Err(e) => {
+                s.toasts.push(
+                    anomaly_rune_ui::Toast::danger("导入 SSH 配置失败").description(e),
+                    tx,
+                );
+            }
+        },
         "open-settings" => s.open_settings(),
         "close-tab" => s.close_active_tab(),
         "quit" => tx.close_window(),
         "toggle-sidebar" => s.main.sidebar_open = !s.main.sidebar_open,
         "toggle-sftp" => s.main.sftp.open = !s.main.sftp.open,
+        "toggle-split" => s.split_active_tab(),
+        "toggle-split-focus" => {
+            s.toggle_split_focus();
+        }
+        "open-search" => {
+            if s.main.active_tab.is_some() {
+                s.clear_active_search();
+                s.search_open = true;
+                s.search_edit = rune::TextEdit::new("");
+            }
+        }
         "toggle-statusbar" => {
             s.settings.show_status_bar = !s.settings.show_status_bar;
         }
@@ -135,6 +179,10 @@ fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
             if let Some(id) = s.main.active_tab {
                 s.paste_clipboard_into_tab(id, tx);
             }
+        }
+        "clear-placeholder" => {
+            // Ctrl+L: universal clear-screen sequence understood by bash/zsh/PowerShell.
+            s.send_active_input(vec![0x0c]);
         }
         "connect-active" => {
             let target = s.main.selected_host.or_else(|| {
@@ -382,9 +430,7 @@ fn host_item(
                             s.connect_host(id);
                         }
                         Some("host-edit") => {
-                            if let Some(host) = s.main.hosts.iter().find(|h| h.id == id) {
-                                s.new_conn = Some(crate::model::NewConnectionForm::from_host(host));
-                            }
+                            s.open_edit_connection(id);
                         }
                         Some("host-disconnect") => {
                             // Close any open tab for this host
@@ -551,8 +597,11 @@ fn folder_item(
                 (p.x, p.y),
                 move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
                     s.open_menu = None;
-                    if let Some("folder-delete") = picked {
-                        s.delete_folder(id);
+                    match picked {
+                        Some("folder-rename") => s.open_rename_folder(id),
+                        Some("folder-new-sub") => s.open_new_folder(Some(id)),
+                        Some("folder-delete") => s.delete_folder(id),
+                        _ => {}
                     }
                     tx.instant();
                 },
@@ -645,17 +694,36 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
                         .color(pal.text),
                 )
                 .child(
-                    icon_btn(
-                        &icons::PLUS,
-                        "新建连接 (Ctrl+T)",
-                        IconButtonVariant::GhostMuted,
-                    )
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.open_new_connection();
-                        tx.instant();
-                    })
-                    .build(p.k)
-                    .key("sidebar-new-host"),
+                    row()
+                        .key("sidebar-actions")
+                        .gap(2.0)
+                        .center_y()
+                        .child(
+                            icon_btn(
+                                &icons::FOLDER,
+                                "新建文件夹",
+                                IconButtonVariant::GhostMuted,
+                            )
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                s.open_new_folder(None);
+                                tx.instant();
+                            })
+                            .build(p.k)
+                            .key("sidebar-new-folder"),
+                        )
+                        .child(
+                            icon_btn(
+                                &icons::PLUS,
+                                "新建连接 (Ctrl+T)",
+                                IconButtonVariant::GhostMuted,
+                            )
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                s.open_new_connection();
+                                tx.instant();
+                            })
+                            .build(p.k)
+                            .key("sidebar-new-host"),
+                        ),
                 ),
         )
         .child(
@@ -987,18 +1055,31 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
 // TerminalBody (El::grid or EmptyState)
 // ---------------------------------------------------------------------------
 
-fn term_grid_el(t: &crate::model::TabState, pal: Palette, suffix: &str, ui_scale: f32) -> El {
+fn term_grid_el(
+    t: &crate::model::TabState,
+    pal: Palette,
+    suffix: &str,
+    cell_w: f32,
+    cell_h: f32,
+    blink_on: bool,
+    tab_id: TabId,
+    right: bool,
+) -> El {
     let mut g = grid(
-        t.cols,
-        theme::CELL_W * ui_scale,
-        theme::CELL_H * ui_scale,
+        t.term.vt.cols(),
+        cell_w,
+        cell_h,
         t.term.rows.clone(),
     )
     .key(format!("terminal-grid{suffix}"))
     .label(format!("terminal screen {}", t.title))
     .focusable(true)
-    .keyboard_focus_only();
-    if t.term.cursor_visible {
+    .keyboard_focus_only()
+    .hit()
+    .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+        handle_terminal_drag(s, d, tx, tab_id, right);
+    });
+    if t.term.cursor_visible && blink_on {
         g = g
             .grid_caret(t.term.cursor.0, t.term.cursor.1)
             .grid_caret_color(pal.accent);
@@ -1006,26 +1087,174 @@ fn term_grid_el(t: &crate::model::TabState, pal: Palette, suffix: &str, ui_scale
     g
 }
 
-fn term_grid_el_right(t: &crate::model::TabState, pal: Palette, ui_scale: f32) -> El {
+fn term_grid_el_right(
+    t: &crate::model::TabState,
+    pal: Palette,
+    cell_w: f32,
+    cell_h: f32,
+    blink_on: bool,
+    tab_id: TabId,
+) -> El {
     let Some(right) = &t.term_right else {
         return el().key("terminal-grid-right-empty").w_full().h_full();
     };
-    let mut g = grid(
-        right.vt.cols(),
-        theme::CELL_W * ui_scale,
-        theme::CELL_H * ui_scale,
-        right.rows.clone(),
-    )
-    .key("terminal-grid-right")
-    .label(format!("terminal screen right {}", t.title))
-    .focusable(true)
-    .keyboard_focus_only();
-    if right.cursor_visible {
+    let mut g = grid(right.vt.cols(), cell_w, cell_h, right.rows.clone())
+        .key("terminal-grid-right")
+        .label(format!("terminal screen right {}", t.title))
+        .focusable(true)
+        .keyboard_focus_only()
+        .hit()
+        .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+            handle_terminal_drag(s, d, tx, tab_id, true);
+        });
+    if right.cursor_visible && blink_on {
         g = g
             .grid_caret(right.cursor.0, right.cursor.1)
             .grid_caret_color(pal.accent);
     }
     g
+}
+
+/// Converts a drag gesture on a terminal pane into a text selection in that pane.
+fn handle_terminal_drag(
+    s: &mut AppState,
+    d: &rune::Drag,
+    tx: &mut Tx,
+    tab_id: TabId,
+    right: bool,
+) {
+    let cw = s.settings.terminal_cell_w().max(1.0);
+    let ch = s.settings.terminal_cell_h().max(1.0);
+    let col = (d.x.max(0.0) / cw).floor() as u16;
+    let row = (d.y.max(0.0) / ch).floor() as u16;
+    let changed = match d.phase {
+        rune::Phase::Down => {
+            s.begin_terminal_selection(tab_id, right, row, col);
+            true
+        }
+        rune::Phase::Move => s.update_terminal_selection(tab_id, right, row, col),
+        rune::Phase::Up => s.finish_terminal_selection(tab_id, right, row, col),
+    };
+    if changed {
+        tx.instant();
+    }
+}
+
+/// Converts a wheel delta (content-movement points/ticks) into history lines to scroll.
+fn wheel_scroll_lines(e: &rune::WheelEvent, cell_h: f32) -> i32 {
+    let amount = match e.ticks {
+        Some(t) => t,
+        None => e.dy / cell_h.max(1.0),
+    };
+    if amount == 0.0 || !amount.is_finite() {
+        0
+    } else if amount.abs() < 1.0 {
+        amount.signum() as i32
+    } else {
+        amount.round() as i32
+    }
+}
+
+/// Builds one terminal pane surface (shared by single pane and both split panes):
+/// focus routing, paste, wheel scrolling and the terminal context menu.
+fn terminal_surface_el(
+    key: &'static str,
+    tab_id: TabId,
+    right: bool,
+    has_sel: bool,
+    content: El,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .focusable(true)
+        .keyboard_focus_only()
+        .hit()
+        .on_focus_change(move |s: &mut AppState, focused: bool, tx: &mut Tx| {
+            s.terminal_focused = focused;
+            if focused {
+                if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.set_focus_right(right);
+                }
+                tx.instant();
+            }
+        })
+        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
+            super::terminal_key_handler(s, ev, tx)
+        })
+        .on_paste(move |s: &mut AppState, text: &str, tx: &mut Tx| {
+            if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                t.set_focus_right(right);
+            }
+            s.paste_text_into_tab(tab_id, text);
+            tx.instant();
+        })
+        .on_wheel(move |s: &mut AppState, e: rune::WheelEvent, tx: &mut Tx| {
+            let delta = wheel_scroll_lines(&e, s.settings.terminal_cell_h());
+            if s.scroll_pane(tab_id, right, delta) {
+                tx.instant();
+            }
+            true
+        })
+        .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+            handle_terminal_drag(s, d, tx, tab_id, right);
+        })
+        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+            s.terminal_focused = true;
+            s.select_tab(tab_id);
+            if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                t.set_focus_right(right);
+            }
+            for m in &mut s.menus {
+                m.close();
+            }
+            let menu = PopupMenu::new()
+                .item(
+                    PopupItem::new("term-select-all", "全选")
+                        .key_equivalent("ctrl+shift+a".parse().unwrap()),
+                )
+                .item(
+                    PopupItem::new("term-copy", "复制")
+                        .enabled(has_sel)
+                        .key_equivalent("ctrl+shift+c".parse().unwrap()),
+                )
+                .item(
+                    PopupItem::new("term-paste", "粘贴")
+                        .key_equivalent("ctrl+shift+v".parse().unwrap()),
+                )
+                .separator()
+                .item(PopupItem::new("term-clear-selection", "取消选择").enabled(has_sel));
+            tx.popup_menu(
+                menu,
+                (p.x, p.y),
+                move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                    s.open_menu = None;
+                    match picked {
+                        Some("term-select-all") => {
+                            s.select_all_tab(tab_id);
+                        }
+                        Some("term-copy") => {
+                            s.copy_tab_selection(tab_id, tx);
+                        }
+                        Some("term-paste") => {
+                            s.paste_clipboard_into_tab(tab_id, tx);
+                        }
+                        Some("term-clear-selection") => {
+                            s.clear_selection_tab(tab_id);
+                        }
+                        _ => {}
+                    }
+                    s.terminal_focused = true;
+                    tx.instant();
+                },
+            );
+            tx.instant();
+        })
+        .child(content)
 }
 
 pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
@@ -1079,78 +1308,17 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
     }
 
     let tab_id = tab.id;
-    let has_sel = tab.sel_all;
-    let surface = col()
-        .key("terminal-surface")
-        .w_full()
-        .h_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .focusable(true)
-        .keyboard_focus_only()
-        .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
-            s.terminal_focused = focused;
-            tx.instant();
-        })
-        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
-            super::terminal_key_handler(s, ev, tx)
-        })
-        .on_paste(move |s: &mut AppState, text: &str, tx: &mut Tx| {
-            s.paste_text_into_tab(tab_id, text);
-            tx.instant();
-        })
-        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
-            s.terminal_focused = true;
-            s.select_tab(tab_id);
-            for m in &mut s.menus {
-                m.close();
-            }
-            let menu = PopupMenu::new()
-                .item(
-                    PopupItem::new("term-select-all", "全选")
-                        .key_equivalent("ctrl+shift+a".parse().unwrap()),
-                )
-                .item(
-                    PopupItem::new("term-copy", "复制")
-                        .enabled(has_sel)
-                        .key_equivalent("ctrl+shift+c".parse().unwrap()),
-                )
-                .item(
-                    PopupItem::new("term-paste", "粘贴")
-                        .key_equivalent("ctrl+shift+v".parse().unwrap()),
-                )
-                .separator()
-                .item(PopupItem::new("term-clear-selection", "取消选择").enabled(has_sel));
-            tx.popup_menu(
-                menu,
-                (p.x, p.y),
-                move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
-                    s.open_menu = None;
-                    match picked {
-                        Some("term-select-all") => {
-                            s.select_all_tab(tab_id);
-                        }
-                        Some("term-copy") => {
-                            s.copy_tab_selection(tab_id, tx);
-                        }
-                        Some("term-paste") => {
-                            s.paste_clipboard_into_tab(tab_id, tx);
-                        }
-                        Some("term-clear-selection") => {
-                            s.clear_selection_tab(tab_id);
-                        }
-                        _ => {}
-                    }
-                    s.terminal_focused = true;
-                    tx.instant();
-                },
-            );
-            tx.instant();
-        })
-        .child(term_grid_el(tab, pal, "", s.settings.ui_scale));
+    let blink_on = !s.settings.cursor_blink || ((s.now * 1.6).rem_euclid(1.0)) < 0.5;
+    let cell_w = s.settings.terminal_cell_w();
+    let cell_h = s.settings.terminal_cell_h();
+    let left_grid = term_grid_el(tab, pal, "", cell_w, cell_h, blink_on, tab_id, false);
+    let left_has_sel = tab.sel_all || tab.term.has_pointer_selection();
+    let surface = terminal_surface_el("terminal-surface", tab_id, false, left_has_sel, left_grid);
 
     let view_content: El = if tab.split {
+        let right_has_sel =
+            tab.sel_all || tab.term_right.as_ref().is_some_and(|t| t.has_pointer_selection());
+        let right_grid = term_grid_el_right(tab, pal, cell_w, cell_h, blink_on, tab_id);
         let right_surface = col()
             .key("split-right-surface")
             .w_full()
@@ -1160,74 +1328,82 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
             .min_w(0.0)
             .focusable(true)
             .keyboard_focus_only()
+            .hit()
+            .on_focus_change(move |s: &mut AppState, focused: bool, tx: &mut Tx| {
+                s.terminal_focused = focused;
+                if focused {
+                    if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        t.set_focus_right(true);
+                    }
+                    tx.instant();
+                }
+            })
             .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
                 super::terminal_key_handler(s, ev, tx)
             })
             .on_paste(move |s: &mut AppState, text: &str, tx: &mut Tx| {
-                if let Some(tab) = s.active_tab_mut() {
-                    if let Some(right) = &mut tab.term_right {
-                        tab.sel_all = false;
-                        right.clear_selection();
-                        right.send_input(text.as_bytes().to_vec());
-                    }
+                if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.set_focus_right(true);
                 }
+                s.paste_text_into_tab(tab_id, text);
                 tx.instant();
+            })
+            .on_wheel(move |s: &mut AppState, e: rune::WheelEvent, tx: &mut Tx| {
+                let delta = wheel_scroll_lines(&e, s.settings.terminal_cell_h());
+                if s.scroll_pane(tab_id, true, delta) {
+                    tx.instant();
+                }
+                true
+            })
+            .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx| {
+                handle_terminal_drag(s, d, tx, tab_id, true);
             })
             .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
                 s.terminal_focused = true;
+                if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.set_focus_right(true);
+                }
                 for m in &mut s.menus {
                     m.close();
                 }
                 let menu = PopupMenu::new()
                     .item(
-                        PopupItem::new("term-select-all-right", "全选")
+                        PopupItem::new("term-select-all", "全选")
                             .key_equivalent("ctrl+shift+a".parse().unwrap()),
                     )
                     .item(
-                        PopupItem::new("term-copy-right", "复制")
-                            .enabled(false)
+                        PopupItem::new("term-copy", "复制")
+                            .enabled(right_has_sel)
                             .key_equivalent("ctrl+shift+c".parse().unwrap()),
                     )
-                    .item(PopupItem::new("term-paste-right", "粘贴"))
+                    .item(
+                        PopupItem::new("term-paste", "粘贴")
+                            .key_equivalent("ctrl+shift+v".parse().unwrap()),
+                    )
                     .separator()
-                    .item(PopupItem::new("term-clear-selection-right", "取消选择").enabled(false));
+                    .item(
+                        PopupItem::new("term-clear-selection", "取消选择")
+                            .enabled(right_has_sel),
+                    );
                 tx.popup_menu(
                     menu,
                     (p.x, p.y),
                     move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
                         s.open_menu = None;
-                        let sel_bg = s.selection_bg_color();
-                        if let Some(tab) = s.active_tab_mut() {
-                            match picked {
-                                Some("term-select-all-right") => {
-                                    if let Some(right) = &mut tab.term_right {
-                                        tab.sel_all = true;
-                                        right.set_selection_highlight(Some(sel_bg));
-                                    }
-                                }
-                                Some("term-copy-right") => {}
-                                Some("term-paste-right") => {
-                                    tx.read_clipboard(
-                                        move |s: &mut AppState, content, _tx| {
-                                            let text = content.text();
-                                            if let Some(tab) = s.active_tab_mut() {
-                                                if let Some(right) =
-                                                    tab.term_right.as_mut()
-                                                {
-                                                    right.send_input(text.as_bytes().to_vec());
-                                                }
-                                            }
-                                        },
-                                    );
-                                }
-                                Some("term-clear-selection-right") => {
-                                    if let Some(right) = &mut tab.term_right {
-                                        tab.sel_all = false;
-                                        right.clear_selection();
-                                    }
-                                }
-                                _ => {}
+                        match picked {
+                            Some("term-select-all") => {
+                                s.select_all_tab(tab_id);
                             }
+                            Some("term-copy") => {
+                                s.copy_tab_selection(tab_id, tx);
+                            }
+                            Some("term-paste") => {
+                                s.paste_clipboard_into_tab(tab_id, tx);
+                            }
+                            Some("term-clear-selection") => {
+                                s.clear_selection_tab(tab_id);
+                            }
+                            _ => {}
                         }
                         s.terminal_focused = true;
                         tx.instant();
@@ -1235,7 +1411,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                 );
                 tx.instant();
             })
-            .child(term_grid_el_right(tab, pal, s.settings.ui_scale));
+            .child(right_grid);
 
         row()
             .key("terminal-split-row")
@@ -1251,6 +1427,16 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                     .h_full()
                     .grow(1.0)
                     .w(0.0)
+                    .on_layout_tx(move |s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+                        let cols = (rect[2] / s.settings.terminal_cell_w()).floor() as i32;
+                        let lines = (rect[3] / s.settings.terminal_cell_h()).floor() as i32;
+                        if cols >= 20
+                            && lines >= 5
+                            && s.apply_split_pane_cells(tab_id, false, cols as u16, lines as u16)
+                        {
+                            tx.instant();
+                        }
+                    })
                     .child(surface),
             )
             .child(
@@ -1262,6 +1448,16 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                     .w(0.0)
                     .border_sides([0.0, 0.0, 0.0, 1.0], pal.border)
                     .pl(8.0)
+                    .on_layout_tx(move |s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+                        let cols = (rect[2] / s.settings.terminal_cell_w()).floor() as i32;
+                        let lines = (rect[3] / s.settings.terminal_cell_h()).floor() as i32;
+                        if cols >= 20
+                            && lines >= 5
+                            && s.apply_split_pane_cells(tab_id, true, cols as u16, lines as u16)
+                        {
+                            tx.instant();
+                        }
+                    })
                     .child(right_surface),
             )
     } else {
@@ -1277,9 +1473,16 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
             .min_h(0.0)
             .items_start()
             .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
-                let scale = s.settings.ui_scale.max(0.1);
-                let cols = (rect[2] / (theme::CELL_W * scale)).floor() as i32;
-                let lines = (rect[3] / (theme::CELL_H * scale)).floor() as i32;
+                let cols = (rect[2] / s.settings.terminal_cell_w()).floor() as i32;
+                let lines = (rect[3] / s.settings.terminal_cell_h()).floor() as i32;
+                if s.active_tab().is_some_and(|t| t.split) {
+                    // Split panes measure themselves; keep the full viewport size for
+                    // restoring the left pane when the split is closed.
+                    if cols >= 20 && lines >= 5 {
+                        s.term_viewport_cells = (cols as u16, lines as u16);
+                    }
+                    return;
+                }
                 if cols >= 20 && lines >= 5 && s.apply_viewport_cells(cols as u16, lines as u16) {
                     tx.instant();
                 }
