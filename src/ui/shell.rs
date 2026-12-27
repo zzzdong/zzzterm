@@ -5,17 +5,18 @@ use anomaly_rune_ui::{
     Tone,
 };
 use rune::{
-    Color, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextStyle, Tx, col, el, grid,
-    icon, row, text,
+    Color, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextStyle, Tx,
+    col, el, grid, icon, row, text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::model::{
-    AppState, ConnectionStatus, FileKind, HostEntry, HostStatus, TransferState, TransferStatus,
-    ZmodemState, sftp_breadcrumbs,
+    AppState, ConnectionStatus, DragItem, DragTarget, FileKind, FolderEntry, HostEntry,
+    HostStatus, TransferState, TransferStatus, ZmodemState, sftp_breadcrumbs,
 };
 use crate::theme::{self, Palette};
+use rune::{DragPayload, PayloadHover, PayloadHoverPhase, PointerEvent};
 
 pub const PRIMARY_LABEL: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -288,10 +289,17 @@ pub fn top_bar(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) -> El 
 }
 
 // ---------------------------------------------------------------------------
-// Sidebar (hosts + filter)
+// Sidebar (hosts + folders + filter)
 // ---------------------------------------------------------------------------
 
-fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
+fn host_item(
+    s: &AppState,
+    h: &HostEntry,
+    active: bool,
+    depth: usize,
+    p: Paint,
+    pal: Palette,
+) -> El {
     let id = h.id;
     let dot = match h.status {
         HostStatus::Connected => el()
@@ -313,6 +321,16 @@ fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
             .fill(pal.text_muted.alpha(0.65)),
     };
     let meta = format!("{}@{}:{}", h.username, h.host, h.port);
+    let indent = (depth as f32) * 14.0;
+    let can_disconnect = matches!(h.status, HostStatus::Connected | HostStatus::Connecting);
+    let is_drag_target = s.main.drag_target == Some(crate::model::DragTarget::Host(id));
+    let drag_fill = if is_drag_target {
+        pal.accent.alpha(0.25)
+    } else if active {
+        pal.bg_active
+    } else {
+        pal.bg_dark.alpha(0.0)
+    };
     row()
         .key(format!("host-item-{id}"))
         .role("button")
@@ -322,14 +340,11 @@ fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
         .px(10.0)
         .gap(8.0)
         .center_y()
-        .fill(if active {
-            pal.bg_active
-        } else {
-            pal.bg_dark.alpha(0.0)
-        })
+        .pl(indent + 10.0)
+        .fill(drag_fill)
         .border_sides(
-            [0.0, 0.0, 0.0, if active { 2.0 } else { 0.0 }],
-            if active {
+            [0.0, 0.0, 0.0, if active || is_drag_target { 2.0 } else { 0.0 }],
+            if active || is_drag_target {
                 pal.accent
             } else {
                 pal.bg_dark.alpha(0.0)
@@ -342,6 +357,102 @@ fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
         .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
             s.connect_host(id);
             tx.instant();
+        })
+        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+            s.select_host(id);
+            for m in &mut s.menus {
+                m.close();
+            }
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("host-connect", "连接"))
+                .item(PopupItem::new("host-edit", "编辑"))
+                .item(
+                    PopupItem::new("host-disconnect", "断开连接")
+                        .enabled(can_disconnect),
+                )
+                .separator()
+                .item(PopupItem::new("host-delete", "删除").destructive(true));
+            tx.popup_menu(
+                menu,
+                (p.x, p.y),
+                move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                    s.open_menu = None;
+                    match picked {
+                        Some("host-connect") => {
+                            s.connect_host(id);
+                        }
+                        Some("host-edit") => {
+                            if let Some(host) = s.main.hosts.iter().find(|h| h.id == id) {
+                                s.new_conn = Some(crate::model::NewConnectionForm::from_host(host));
+                            }
+                        }
+                        Some("host-disconnect") => {
+                            // Close any open tab for this host
+                            if let Some(host) = s.main.hosts.iter().find(|h| h.id == id)
+                                && let Some(tab_id) = host.open_tab
+                            {
+                                s.close_tab(tab_id);
+                            }
+                            let h = s.main.hosts.iter_mut().find(|h| h.id == id);
+                            if let Some(h) = h {
+                                h.status = HostStatus::Disconnected;
+                                h.open_tab = None;
+                            }
+                        }
+                        Some("host-delete") => {
+                            s.delete_host(id);
+                        }
+                        _ => {}
+                    }
+                    s.terminal_focused = true;
+                    tx.instant();
+                },
+            );
+            tx.instant();
+        })
+        // Drag-and-drop: this host item can be dragged as a source
+        .drag_payload(DragItem::Host(id))
+        // Accept drops of other hosts or folders onto this host (reorder within same folder)
+        .accepts_payload(move |_s: &AppState, p: &DragPayload| {
+            if p.is::<DragItem>() {
+                let item = p.downcast_ref::<DragItem>().unwrap();
+                // Don't accept dropping onto itself
+                match item {
+                    DragItem::Host(hid) => *hid != id,
+                    DragItem::Folder(_) => true,
+                }
+            } else {
+                false
+            }
+        })
+        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+            if p.is::<DragItem>() {
+                let item = p.downcast_ref::<DragItem>().unwrap();
+                match item {
+                    DragItem::Host(src_id) => {
+                        // Reorder: move the dragged host to just before this host
+                        s.reorder_host_before(*src_id, id);
+                    }
+                    DragItem::Folder(src_id) => {
+                        // Move folder onto this host: move folder under this host's folder
+                        let target_folder = s.main.hosts.iter().find(|h| h.id == id).and_then(|h| h.folder_id);
+                        s.move_folder(*src_id, target_folder);
+                    }
+                }
+            }
+            s.clear_drag_target();
+            tx.instant();
+        })
+        // Hover feedback: set drag target when payload enters/moves over this host
+        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
+            match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    s.set_drag_target(Some(DragTarget::Host(id)));
+                }
+                PayloadHoverPhase::Leave => {
+                    s.clear_drag_target();
+                }
+            }
         })
         .child(dot)
         .child(
@@ -370,6 +481,139 @@ fn host_item(h: &HostEntry, active: bool, p: Paint, pal: Palette) -> El {
                         .color(pal.text_muted)
                         .truncate(),
                 ),
+        )
+}
+
+fn folder_item(
+    s: &AppState,
+    folder: &FolderEntry,
+    active: bool,
+    depth: usize,
+    p: Paint,
+    pal: Palette,
+) -> El {
+    let id = folder.id;
+    let indent = (depth as f32) * 14.0;
+    let has_children = AppState::folder_has_children(id, &s.main.folders, &s.main.hosts);
+    let is_drag_target = s.main.drag_target == Some(crate::model::DragTarget::Folder(id));
+    let arrow = if has_children {
+        if folder.expanded {
+            text("▾").font(p.meta()).color(pal.text_muted)
+        } else {
+            text("▸").font(p.meta()).color(pal.text_muted)
+        }
+    } else {
+        el().key("folder-no-arrow").size(11.0, 11.0).a11y_hidden()
+    };
+    row()
+        .key(format!("folder-item-{id}"))
+        .role("button")
+        .label(folder.name.clone())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .pl(indent + 10.0)
+        .fill(if is_drag_target {
+            pal.accent.alpha(0.25)
+        } else if active {
+            pal.bg_active
+        } else {
+            pal.bg_dark.alpha(0.0)
+        })
+        .border_sides(
+            [0.0, 0.0, 0.0, if active || is_drag_target { 2.0 } else { 0.0 }],
+            if active || is_drag_target {
+                pal.accent
+            } else {
+                pal.bg_dark.alpha(0.0)
+            },
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.toggle_folder(id);
+            tx.instant();
+        })
+        .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+            for m in &mut s.menus {
+                m.close();
+            }
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("folder-rename", "重命名"))
+                .item(PopupItem::new("folder-new-sub", "新建子文件夹"))
+                .separator()
+                .item(
+                    PopupItem::new("folder-delete", "删除文件夹")
+                        .destructive(true),
+                );
+            tx.popup_menu(
+                menu,
+                (p.x, p.y),
+                move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                    s.open_menu = None;
+                    if let Some("folder-delete") = picked {
+                        s.delete_folder(id);
+                    }
+                    tx.instant();
+                },
+            );
+            tx.instant();
+        })
+        // Drag-and-drop: this folder item can be dragged as a source
+        .drag_payload(DragItem::Folder(id))
+        // Accept drops of hosts or other folders into this folder
+        .accepts_payload(move |_s: &AppState, p: &DragPayload| {
+            if p.is::<DragItem>() {
+                let item = p.downcast_ref::<DragItem>().unwrap();
+                // Don't accept dropping a folder onto itself or its descendant
+                match item {
+                    DragItem::Host(_) => true,
+                    DragItem::Folder(src_id) => *src_id != id,
+                }
+            } else {
+                false
+            }
+        })
+        // Hover feedback: set drag target when payload enters/moves over this folder
+        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
+            match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    s.set_drag_target(Some(DragTarget::Folder(id)));
+                }
+                PayloadHoverPhase::Leave => {
+                    s.clear_drag_target();
+                }
+            }
+        })
+        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+            if p.is::<DragItem>() {
+                let item = p.downcast_ref::<DragItem>().unwrap();
+                match item {
+                    DragItem::Host(src_id) => {
+                        // Move host into this folder
+                        s.move_host_to_folder(*src_id, Some(id));
+                    }
+                    DragItem::Folder(src_id) => {
+                        // Move folder into this folder as a child
+                        s.move_folder(*src_id, Some(id));
+                    }
+                }
+            }
+            s.clear_drag_target();
+            tx.instant();
+        })
+        .child(arrow)
+        .child(
+            icon(&icons::FOLDER, 13.0)
+                .color(pal.text_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            text(folder.name.clone())
+                .key("folder-name")
+                .font(p.row_title())
+                .color(pal.text)
+                .truncate(),
         )
 }
 
@@ -426,45 +670,51 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
             ),
         );
 
-    let filtered = s.filtered_hosts();
-    let favs: Vec<&HostEntry> = filtered.iter().copied().filter(|h| h.favorite).collect();
-    let recents: Vec<&HostEntry> = filtered.iter().copied().filter(|h| h.recent).collect();
-    let mut list = col().key("sidebar-list").w_full().px(4.0).gap(4.0);
-    if !favs.is_empty() {
-        let mut group = col()
-            .key("sidebar-group-favorites")
-            .w_full()
-            .gap(2.0)
-            .child(
-                text("收藏")
-                    .key("section-favorites")
-                    .font(p.label())
-                    .color(pal.text_muted)
-                    .mt(4.0)
-                    .mb(4.0),
-            );
-        for h in favs {
-            let active = s.main.selected_host == Some(h.id);
-            group = group.child(host_item(h, active, p, pal));
-        }
-        list = list.child(group);
-    }
-    if !recents.is_empty() {
-        let mut group = col().key("sidebar-group-recents").w_full().gap(2.0).child(
-            text("最近会话")
-                .key("section-recents")
-                .font(p.label())
-                .color(pal.text_muted)
-                .mt(4.0)
-                .mb(4.0),
-        );
-        for h in recents {
-            let active = s.main.selected_host == Some(h.id);
-            group = group.child(host_item(h, active, p, pal));
-        }
-        list = list.child(group);
-    }
-    if filtered.is_empty() {
+    let filter_q = if s.main.host_filter_edit.text.trim().is_empty() {
+        None
+    } else {
+        Some(s.main.host_filter_edit.text.trim())
+    };
+    let tree =
+        crate::model::AppState::build_sidebar_tree(&s.main.folders, &s.main.hosts, filter_q);
+
+    let mut list = col()
+        .key("sidebar-list")
+        .w_full()
+        .px(4.0)
+        .gap(2.0)
+        // Accept drops onto the empty list area to move items to root level
+        .accepts_payload(move |_s: &AppState, p: &DragPayload| {
+            p.is::<DragItem>()
+        })
+        // Hover feedback: set drag target to root when payload is over the list background
+        .on_payload_hover(move |s: &mut AppState, hover: &PayloadHover, _tx: &mut Tx| {
+            match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    s.set_drag_target(Some(DragTarget::Root));
+                }
+                PayloadHoverPhase::Leave => {
+                    s.clear_drag_target();
+                }
+            }
+        })
+        // Drop onto root level: move host/folder out of any folder
+        .on_payload_drop(move |s: &mut AppState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+            if p.is::<DragItem>() {
+                let item = p.downcast_ref::<DragItem>().unwrap();
+                match item {
+                    DragItem::Host(src_id) => {
+                        s.move_host_to_folder(*src_id, None);
+                    }
+                    DragItem::Folder(src_id) => {
+                        s.move_folder(*src_id, None);
+                    }
+                }
+            }
+            s.clear_drag_target();
+            tx.instant();
+        });
+    if tree.is_empty() {
         list = list.child(
             text("没有匹配的主机")
                 .key("host-filter-empty")
@@ -473,6 +723,29 @@ pub fn sidebar(s: &AppState, p: Paint, pal: Palette) -> El {
                 .px(10.0)
                 .py(10.0),
         );
+    } else {
+        for (node, depth) in &tree {
+            match node {
+                crate::model::SidebarTreeNode::Folder(folder_id) => {
+                    let folder = s
+                        .main
+                        .folders
+                        .iter()
+                        .find(|f| f.id == *folder_id);
+                    if let Some(folder) = folder {
+                        let active = false; // folders don't have "active" selection state
+                        list = list.child(folder_item(s, folder, active, *depth, p, pal));
+                    }
+                }
+                crate::model::SidebarTreeNode::Host(host_id) => {
+                    let host = s.main.hosts.iter().find(|h| h.id == *host_id);
+                    if let Some(host) = host {
+                        let active = s.main.selected_host == Some(*host_id);
+                        list = list.child(host_item(s, host, active, *depth, p, pal));
+                    }
+                }
+            }
+        }
     }
 
     col_el.child(list)
@@ -603,6 +876,29 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
         .key("tab-new"),
     );
 
+    tabs_row = tabs_row.child(
+        icon_btn(
+            &icons::TERMINAL,
+            "新建本地终端",
+            IconButtonVariant::GhostMuted,
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            match s.open_local_shell_tab() {
+                Ok(_) => {}
+                Err(e) => {
+                    s.toasts.push(
+                        anomaly_rune_ui::Toast::danger("本地终端启动失败")
+                            .description(e),
+                        tx,
+                    );
+                }
+            }
+            tx.instant();
+        })
+        .build(p.k)
+        .key("tab-new-local"),
+    );
+
     let sftp_open = s.main.sftp.open;
     let split_on = s.active_tab().map(|t| t.split).unwrap_or(false);
     let right = row()
@@ -654,8 +950,8 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
             )
             .pressed(split_on)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if let Some(t) = s.active_tab_mut() {
-                    t.split = !t.split;
+                if s.active_tab_mut().is_some() {
+                    s.split_active_tab();
                 }
                 tx.instant();
             })
@@ -705,6 +1001,28 @@ fn term_grid_el(t: &crate::model::TabState, pal: Palette, suffix: &str, ui_scale
     if t.term.cursor_visible {
         g = g
             .grid_caret(t.term.cursor.0, t.term.cursor.1)
+            .grid_caret_color(pal.accent);
+    }
+    g
+}
+
+fn term_grid_el_right(t: &crate::model::TabState, pal: Palette, ui_scale: f32) -> El {
+    let Some(right) = &t.term_right else {
+        return el().key("terminal-grid-right-empty").w_full().h_full();
+    };
+    let mut g = grid(
+        right.vt.cols(),
+        theme::CELL_W * ui_scale,
+        theme::CELL_H * ui_scale,
+        right.rows.clone(),
+    )
+    .key("terminal-grid-right")
+    .label(format!("terminal screen right {}", t.title))
+    .focusable(true)
+    .keyboard_focus_only();
+    if right.cursor_visible {
+        g = g
+            .grid_caret(right.cursor.0, right.cursor.1)
             .grid_caret_color(pal.accent);
     }
     g
@@ -833,6 +1151,92 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
         .child(term_grid_el(tab, pal, "", s.settings.ui_scale));
 
     let view_content: El = if tab.split {
+        let right_surface = col()
+            .key("split-right-surface")
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .focusable(true)
+            .keyboard_focus_only()
+            .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
+                super::terminal_key_handler(s, ev, tx)
+            })
+            .on_paste(move |s: &mut AppState, text: &str, tx: &mut Tx| {
+                if let Some(tab) = s.active_tab_mut() {
+                    if let Some(right) = &mut tab.term_right {
+                        tab.sel_all = false;
+                        right.clear_selection();
+                        right.send_input(text.as_bytes().to_vec());
+                    }
+                }
+                tx.instant();
+            })
+            .on_secondary_press(move |s: &mut AppState, p: PointerPress, tx: &mut Tx| {
+                s.terminal_focused = true;
+                for m in &mut s.menus {
+                    m.close();
+                }
+                let menu = PopupMenu::new()
+                    .item(
+                        PopupItem::new("term-select-all-right", "全选")
+                            .key_equivalent("ctrl+shift+a".parse().unwrap()),
+                    )
+                    .item(
+                        PopupItem::new("term-copy-right", "复制")
+                            .enabled(false)
+                            .key_equivalent("ctrl+shift+c".parse().unwrap()),
+                    )
+                    .item(PopupItem::new("term-paste-right", "粘贴"))
+                    .separator()
+                    .item(PopupItem::new("term-clear-selection-right", "取消选择").enabled(false));
+                tx.popup_menu(
+                    menu,
+                    (p.x, p.y),
+                    move |s: &mut AppState, picked: Option<&str>, tx: &mut Tx| {
+                        s.open_menu = None;
+                        let sel_bg = s.selection_bg_color();
+                        if let Some(tab) = s.active_tab_mut() {
+                            match picked {
+                                Some("term-select-all-right") => {
+                                    if let Some(right) = &mut tab.term_right {
+                                        tab.sel_all = true;
+                                        right.set_selection_highlight(Some(sel_bg));
+                                    }
+                                }
+                                Some("term-copy-right") => {}
+                                Some("term-paste-right") => {
+                                    tx.read_clipboard(
+                                        move |s: &mut AppState, content, _tx| {
+                                            let text = content.text();
+                                            if let Some(tab) = s.active_tab_mut() {
+                                                if let Some(right) =
+                                                    tab.term_right.as_mut()
+                                                {
+                                                    right.send_input(text.as_bytes().to_vec());
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                Some("term-clear-selection-right") => {
+                                    if let Some(right) = &mut tab.term_right {
+                                        tab.sel_all = false;
+                                        right.clear_selection();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        s.terminal_focused = true;
+                        tx.instant();
+                    },
+                );
+                tx.instant();
+            })
+            .child(term_grid_el_right(tab, pal, s.settings.ui_scale));
+
         row()
             .key("terminal-split-row")
             .w_full()
@@ -858,7 +1262,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
                     .w(0.0)
                     .border_sides([0.0, 0.0, 0.0, 1.0], pal.border)
                     .pl(8.0)
-                    .child(term_grid_el(tab, pal, "-split", s.settings.ui_scale)),
+                    .child(right_surface),
             )
     } else {
         surface

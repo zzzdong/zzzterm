@@ -110,6 +110,9 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             keepalive_secs: Some(30),
             interactive: true,
             jump: None,
+            host_key_policy: zzzterm::known_hosts::HostKeyPolicy::default(),
+            proxy: None,
+            port_forwards: Vec::new(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         spawn_connection_test(target, tx, std::sync::Arc::new(std::sync::Mutex::new(None)));
@@ -252,7 +255,10 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             recent: false,
             status: HostStatus::Disconnected,
             open_tab: None,
+            folder_id: None,
             jump: None,
+            proxy: None,
+            port_forwards: Vec::new(),
         });
         s.connect_host(extra_id);
         s.terminal_focused = true;

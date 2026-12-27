@@ -11,10 +11,12 @@ pub mod shell;
 
 pub use keys::key_to_bytes;
 
-use anomaly_rune_ui::{CommandPalette, Paint, PaletteItem, ToastOverlay};
+use anomaly_rune_ui::{Button, CommandPalette, Paint, PaletteItem, ToastOverlay};
 use rune::{
-    App, AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, Runtime, Tx, WindowOptions, col, row,
+    App, AppSpec, Cx, El, Key, KeyEvent, PopupMenuRequest, Runtime, TextEdit, Tx, WindowOptions,
+    col, row, text,
 };
+use rune_kit::{TextInput};
 use rune_theme_opencode::icons;
 
 use crate::model::{AppState, Section};
@@ -200,6 +202,40 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
             _ => {}
         }
     }
+    // Ctrl+F: open terminal search.
+    let is_ctrl_f = (ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && !cfg!(target_os = "macos"))
+        || (cfg!(target_os = "macos")
+            && ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.shift
+            && !ev.mods.alt);
+    if is_ctrl_f {
+        if let Some(ch) = key_ch(ev) {
+            if ch.to_ascii_lowercase() == 'f' {
+                if let Some(tab_id) = s.main.active_tab {
+                    s.main.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
+                        t.clear_search();
+                        tx.instant();
+                    });
+                    s.search_open = true;
+                    s.search_edit = TextEdit::new("");
+                    tx.instant();
+                    return true;
+                }
+            }
+        }
+    }
+    // Close search overlay on Esc.
+    if s.search_open && matches!(ev.key, Key::Escape) {
+        s.search_open = false;
+        if let Some(tab_id) = s.main.active_tab {
+            if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.clear_search();
+            }
+        }
+        tx.instant();
+        return true;
+    }
     let Some(tab) = s.active_tab() else {
         return false;
     };
@@ -252,7 +288,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .dark_override()
         .unwrap_or_else(|| cx.system_dark());
     let p = Paint::from_cx(cx, Some(dark), s.main.density);
-    let pal = theme::Palette::resolve(s.main.theme, cx.system_dark());
+    let pal = theme::Palette::resolve(s.main.theme, s.settings.color_scheme, cx.system_dark());
     let mut layer = Vec::new();
 
     let terminal_area = col()
@@ -316,6 +352,114 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .mount(p, &mut layer);
     }
     ToastOverlay::new(&s.toasts, |s: &mut AppState| &mut s.toasts).mount(p, cx, &mut layer);
+
+    // Terminal search overlay (Ctrl+F / Esc to close).
+    if s.search_open {
+        let tab = s.active_tab().unwrap();
+        let match_count = tab.search_matches.len();
+        let current = tab.search_current;
+        let search_overlay = col()
+            .key("terminal-search-overlay")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .fill(pal.bg_panel)
+            .border(1.0, pal.border)
+            .radius(6.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("查找")
+                            .font(p.meta())
+                            .color(pal.text_muted)
+                            .w(24.0),
+                    )
+                    .child(
+                        TextInput::new(&s.search_edit)
+                            .placeholder("输入查找内容…")
+                            .width(None)
+                            .on_edit(|s: &mut AppState| {
+                                let q = s.search_edit.text.clone();
+                                if let Some(tab_id) = s.main.active_tab {
+                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        if q.is_empty() {
+                                            tab.clear_search();
+                                        } else {
+                                            tab.start_search(q);
+                                        }
+                                    }
+                                }
+                                &mut s.search_edit
+                            })
+                            .build(p.k),
+                    )
+                    .child(
+                        text(format!(
+                            "{}/{}",
+                            if match_count > 0 { current + 1 } else { 0 },
+                            match_count
+                        ))
+                        .font(p.meta())
+                        .color(pal.text_muted)
+                        .w(40.0),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        Button::new("↑ 上一个")
+                            .key("search-prev")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                if let Some(tab_id) = s.main.active_tab {
+                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        tab.find_previous();
+                                    }
+                                }
+                                tx.instant();
+                            })
+                            .build(p),
+                    )
+                    .child(
+                        Button::new("下一个 ↓")
+                            .key("search-next")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                if let Some(tab_id) = s.main.active_tab {
+                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        tab.find_next();
+                                    }
+                                }
+                                tx.instant();
+                            })
+                            .build(p),
+                    )
+                    .child(
+                        Button::new("关闭 (Esc)")
+                            .key("search-close")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                s.search_open = false;
+                                if let Some(tab_id) = s.main.active_tab {
+                                    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        tab.clear_search();
+                                    }
+                                }
+                                tx.instant();
+                            })
+                            .build(p),
+                    ),
+        );
+        layer.push(search_overlay);
+    }
 
     rune_kit::root(base, layer)
 }
@@ -408,6 +552,10 @@ pub fn build_headless_runtime(size: (f32, f32)) -> Runtime<AppState> {
 
 pub fn run() {
     app_with_menus()
-        .window_options(WindowOptions::default().borderless(true))
+        .window_options(
+            WindowOptions::default()
+                .resizable(true)
+                .min_size((960.0, 600.0)),
+        )
         .run();
 }

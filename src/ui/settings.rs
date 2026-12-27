@@ -5,11 +5,12 @@ use anomaly_rune_ui::{
     PickerOption, PickerStyle, ScrimBounds, Segmented, SettingsRow, SettingsSection, StatusPill,
     Toast, Tone,
 };
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_theme_opencode::icons;
 
-use crate::model::{AppState, Section};
+use crate::model::{AppState, ColorScheme, Section};
 use crate::theme::{self, Palette, ThemeMode};
+use rune_kit::TextInput;
 
 fn kbd(keys: &[&str], p: Paint, pal: Palette) -> El {
     let mut r = row().gap(3.0).center_y();
@@ -113,6 +114,9 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
         .pl(16.0)
         .pr(4.0)
         .gap(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(
             col()
                 .w_full()
@@ -247,23 +251,52 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 tx.instant();
             })
             .build(p);
+
+            let scheme_labels = ["东京之夜 (深色)", "东京之夜 (浅色)", "Solarized 深色"];
+            let scheme_seg = Segmented::new(
+                "settings-scheme-seg",
+                &scheme_labels,
+                Some(s.settings.color_scheme.index()),
+            )
+            .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
+                s.settings.color_scheme = ColorScheme::from_index(idx.min(2));
+                s.sync_appearance();
+                tx.instant();
+            })
+            .build(p);
+
             SettingsSection::new("settings-terminal-card", "终端显示")
                 .row(
                     SettingsRow::new("row-font-family", "字体族")
-                        .description(theme::MONO_STACK)
+                        .control(
+                            TextInput::new(&s.settings.font_family_edit)
+                                .placeholder(theme::MONO_STACK)
+                                .width(Some(0.0))
+                                .on_edit(|s: &mut AppState| {
+                                    s.settings.font_family = s.settings.font_family_edit.text.clone();
+                                    &mut s.settings.font_family_edit
+                                })
+                                .build(p.k),
+                        )
                         .build(p),
                 )
                 .row(
                     SettingsRow::new("row-font-size", "字号 / 行高")
                         .control(
-                            text(format!(
-                                "{:.0} pt / {}",
-                                s.settings.font_size,
-                                theme::CELL_H
-                            ))
-                            .font(p.meta())
-                            .color(p.muted()),
+                            TextInput::new(&s.settings.font_size_edit)
+                                .placeholder("14 pt / 19 px")
+                                .width(Some(120.0))
+                                .on_edit(|s: &mut AppState| {
+                                    if let Ok(f) = s.settings.font_size_edit.text.trim().parse::<f32>()
+                                        && (1.0..=72.0).contains(&f)
+                                    {
+                                        s.settings.font_size = f;
+                                    }
+                                    &mut s.settings.font_size_edit
+                                })
+                                .build(p.k),
                         )
+                        .description(format!("{:.0} pt / {} px", s.settings.font_size, theme::CELL_H))
                         .build(p),
                 )
                 .row(
@@ -281,15 +314,39 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 .row(
                     SettingsRow::new("row-scrollback", "滚动缓冲行数")
                         .control(
-                            text(s.settings.scrollback_lines.to_string())
-                                .font(p.meta())
-                                .color(p.muted()),
+                            TextInput::new(&s.settings.scrollback_edit)
+                                .placeholder("5000")
+                                .width(Some(120.0))
+                                .on_edit(|s: &mut AppState| {
+                                    if let Ok(n) = s.settings.scrollback_edit.text.trim().parse::<u32>()
+                                        && (100..=100000).contains(&n)
+                                    {
+                                        s.settings.scrollback_lines = n;
+                                    }
+                                    &mut s.settings.scrollback_edit
+                                })
+                                .build(p.k),
                         )
+                        .description(format!("当前 {} 行", s.settings.scrollback_lines))
                         .build(p),
                 )
                 .row(
                     SettingsRow::new("row-color-scheme", "配色方案")
-                        .control(text("Tokyo Night").font(p.meta()).color(p.muted()))
+                        .control(scheme_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-encoding", "编码")
+                        .control(
+                            TextInput::new(&s.settings.encoding_edit)
+                                .placeholder("UTF-8")
+                                .width(Some(120.0))
+                                .on_edit(|s: &mut AppState| {
+                                    s.settings.encoding = s.settings.encoding_edit.text.clone();
+                                    &mut s.settings.encoding_edit
+                                })
+                                .build(p.k),
+                        )
                         .build(p),
                 )
                 .build(p)

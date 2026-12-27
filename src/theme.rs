@@ -3,6 +3,8 @@
 use anomaly_rune_ui::DensityProfile;
 use rune::Color;
 
+use crate::model::ColorScheme;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
     Light,
@@ -132,15 +134,41 @@ impl Palette {
         }
     }
 
-    pub fn resolve(mode: ThemeMode, system_dark: bool) -> Self {
+    pub fn solarized_dark() -> Self {
+        Self {
+            dark: true,
+            bg: hex(0x002b36),
+            bg_dark: hex(0x00222a),
+            bg_panel: hex(0x073642),
+            bg_hover: hex(0x586e75),
+            bg_active: hex(0x657b83),
+            border: hex(0x073642),
+            text: hex(0x839496),
+            text_muted: hex(0x586e75),
+            accent: hex(0x268bd2),
+            success: hex(0x859900),
+            warning: hex(0xb58900),
+            error: hex(0xdc322f),
+            cyan: hex(0x2aa198),
+            magenta: hex(0x6c71c4),
+        }
+    }
+
+    pub fn resolve(mode: ThemeMode, scheme: ColorScheme, system_dark: bool) -> Self {
         let dark = match mode.dark_override() {
             Some(d) => d,
             None => system_dark,
         };
-        if dark {
-            Self::tokyo_night()
-        } else {
-            Self::tokyo_day()
+        match scheme {
+            ColorScheme::TokyoNight => {
+                if dark {
+                    Self::tokyo_night()
+                } else {
+                    Self::tokyo_day()
+                }
+            }
+            ColorScheme::TokyoDay => Self::tokyo_day(),
+            ColorScheme::SolarizedDark => Self::solarized_dark(),
         }
     }
 }

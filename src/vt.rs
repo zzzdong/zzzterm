@@ -1,6 +1,7 @@
 //! VT layer: wraps `alacritty_terminal::Term` fed by shell channel bytes and converts
 //! `renderable_content()` into Rune `GridRow`s for `El::grid`. No SSH awaits here.
 
+use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,7 +12,9 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor, Rgb};
-use rune::{Color, GridRow, Span, TextStyle};
+use rune::{Color, Family, GridRow, Span, TextStyle};
+
+use crate::theme;
 
 #[derive(Clone, Copy)]
 pub struct VtSize {
@@ -45,6 +48,7 @@ impl EventListener for Proxy {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct VtSnapshot {
     pub rows: Vec<Rc<GridRow>>,
     pub cursor: (u16, u16),
@@ -59,9 +63,17 @@ pub struct VtTerm {
     cols: u16,
     lines: u16,
     style: TextStyle,
+    font_family: String,
+    scrollback_lines: u32,
+    on_pty_write: Arc<dyn Fn(String) + Send + Sync>,
     default_fg: Rgb,
     default_bg: Rgb,
     selection_bg: Option<Color>,
+    /// Set to `true` whenever the VT contents or style may have changed.
+    /// `snapshot()` returns the cached result until this is cleared.
+    dirty: StdCell<bool>,
+    /// Cached snapshot, valid only when `dirty` is `false`.
+    cached: RefCell<Option<VtSnapshot>>,
 }
 
 impl VtTerm {
@@ -70,6 +82,8 @@ impl VtTerm {
         lines: u16,
         font_size: f32,
         cell_h: f32,
+        font_family: &str,
+        scrollback_lines: u32,
         default_fg: Color,
         default_bg: Color,
         on_pty_write: impl Fn(String) + Send + Sync + 'static,
@@ -79,19 +93,27 @@ impl VtTerm {
             lines: lines as usize,
         };
         let config = alacritty_terminal::term::Config {
-            scrolling_history: 5000,
+            scrolling_history: scrollback_lines as usize,
             ..Default::default()
         };
+        let on_pty_write_arc = Arc::new(on_pty_write);
         let proxy = Proxy {
-            on_pty_write: Arc::new(on_pty_write),
+            on_pty_write: on_pty_write_arc.clone(),
         };
         let term = Term::new(config, &size, proxy);
+        let style = TextStyle::new(font_size, 400.0)
+            .lh(cell_h)
+            .mono()
+            .family(Family::intern(font_family));
         Self {
             term,
             parser: Processor::new(),
             cols,
             lines,
-            style: TextStyle::new(font_size, 400.0).lh(cell_h).mono(),
+            style,
+            font_family: font_family.to_string(),
+            scrollback_lines,
+            on_pty_write: on_pty_write_arc,
             default_fg: Rgb {
                 r: linear_to_srgb_u8(default_fg.r),
                 g: linear_to_srgb_u8(default_fg.g),
@@ -103,11 +125,16 @@ impl VtTerm {
                 b: linear_to_srgb_u8(default_bg.b),
             },
             selection_bg: None,
+            dirty: StdCell::new(true),
+            cached: RefCell::new(None),
         }
     }
 
     pub fn set_selection_bg(&mut self, bg: Option<Color>) {
-        self.selection_bg = bg;
+        if self.selection_bg != bg {
+            self.selection_bg = bg;
+            self.dirty.set(true);
+        }
     }
 
     pub fn cols(&self) -> u16 {
@@ -120,10 +147,46 @@ impl VtTerm {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        self.dirty.set(true);
     }
 
     pub fn set_font_metrics(&mut self, font_size: f32, cell_h: f32) {
-        self.style = TextStyle::new(font_size, 400.0).lh(cell_h).mono();
+        self.style = TextStyle::new(font_size, 400.0)
+            .lh(cell_h)
+            .mono()
+            .family(Family::intern(&self.font_family));
+        self.dirty.set(true);
+    }
+
+    pub fn set_font_family(&mut self, font_family: &str) {
+        if self.font_family != font_family {
+            self.font_family = font_family.to_string();
+            self.style = TextStyle::new(14.0, 400.0)
+                .lh(theme::CELL_H)
+                .mono()
+                .family(Family::intern(font_family));
+            self.dirty.set(true);
+        }
+    }
+
+    pub fn set_scrollback(&mut self, scrollback_lines: u32) {
+        if self.scrollback_lines != scrollback_lines {
+            self.scrollback_lines = scrollback_lines;
+            // Recreate the term with new scrolling history config
+            let size = VtSize {
+                cols: self.cols as usize,
+                lines: self.lines as usize,
+            };
+            let config = alacritty_terminal::term::Config {
+                scrolling_history: scrollback_lines as usize,
+                ..Default::default()
+            };
+            let proxy = Proxy {
+                on_pty_write: self.on_pty_write.clone(),
+            };
+            self.term = Term::new(config, &size, proxy);
+            self.dirty.set(true);
+        }
     }
 
     pub fn resize(&mut self, cols: u16, lines: u16) {
@@ -136,9 +199,16 @@ impl VtTerm {
         });
         self.cols = cols;
         self.lines = lines;
+        self.dirty.set(true);
     }
 
     pub fn snapshot(&self) -> VtSnapshot {
+        if !self.dirty.get()
+            && let Some(cached) = self.cached.borrow().as_ref()
+        {
+            return cached.clone();
+        }
+
         let content = self.term.renderable_content();
         let cols = self.cols as usize;
         let lines = self.lines as usize;
@@ -164,13 +234,16 @@ impl VtTerm {
             .clamp(0, (lines as i32).saturating_sub(1));
         let cursor_visible = !matches!(content.cursor.shape, CursorShape::Hidden);
 
-        VtSnapshot {
+        let snap = VtSnapshot {
             rows,
             cursor: (cursor_col as u16, cursor_row as u16),
             cursor_visible,
             app_cursor: content.mode.contains(TermMode::APP_CURSOR),
             text_lines,
-        }
+        };
+        self.cached.replace(Some(snap.clone()));
+        self.dirty.set(false);
+        snap
     }
 
     fn build_row(&self, cells: &[Option<&Cell>], colors: &Colors) -> (GridRow, String) {

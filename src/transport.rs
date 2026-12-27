@@ -20,8 +20,11 @@ use russh::{MethodKind, MethodSet};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
+use crate::known_hosts::{
+    HostKeyCheckResult, HostKeyPolicy, KnownHosts, key_fingerprint, server_key_parts,
+};
 use crate::zmodem::{
     ZmCtrl, ZmEngineMode, ZmEngineMsg, ZmInitKind, ZmLink, ZmTransportEvent, holdback_len,
     scan_zmodem, spawn_zmodem_engine,
@@ -53,6 +56,15 @@ pub struct SshTarget {
     /// Connected via `direct-tcpip` and `client::connect_stream`; the bastion session
     /// is kept alive for the lifetime of the target session.
     pub jump: Option<Box<SshTarget>>,
+    /// Host key checking policy for this connection.
+    pub host_key_policy: HostKeyPolicy,
+    /// Optional proxy: "socks5://host:port" or "http://host:port" (CONNECT method).
+    /// When set, the TCP connection to the target host is established through this proxy.
+    pub proxy: Option<String>,
+    /// Local port forwarding specifications: "local_port:remote_host:remote_port".
+    /// When set, a local listener accepts connections and tunnels them through the SSH
+    /// session to the specified remote host:port.
+    pub port_forwards: Vec<String>,
 }
 
 impl SshTarget {
@@ -72,6 +84,9 @@ impl SshTarget {
             keepalive_secs: Some(30),
             interactive: true,
             jump: None,
+            host_key_policy: HostKeyPolicy::default(),
+            proxy: None,
+            port_forwards: Vec::new(),
         }
     }
 }
@@ -101,6 +116,9 @@ pub enum TransportEvent {
     Disconnected(String),
     Error(String),
     Zmodem(ZmTransportEvent),
+    /// Host key check result from the SSH handshake. Emitted after a successful connection
+    /// so the UI can show a fingerprint toast when a key was newly accepted or warn on mismatch.
+    HostKey(HostKeyCheckResult),
 }
 
 pub type WakeCallback = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
@@ -174,14 +192,22 @@ struct SessionCloner {
     _jump_keepalive: Arc<Vec<client::Handle<SshClientHandler>>>,
     /// Number of live shell channels (primary + cloned) on this runtime; keeps the runtime alive.
     active_channels: Arc<Mutex<usize>>,
+    /// Signaled when `active_channels` drops to zero, so `run_session` can stop polling.
+    channel_closed: Arc<Notify>,
 }
 
-struct ActiveChannelGuard(Arc<Mutex<usize>>);
+struct ActiveChannelGuard {
+    active_channels: Arc<Mutex<usize>>,
+    channel_closed: Arc<Notify>,
+}
 
 impl Drop for ActiveChannelGuard {
     fn drop(&mut self) {
-        if let Ok(mut n) = self.0.lock() {
+        if let Ok(mut n) = self.active_channels.lock() {
             *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.channel_closed.notify_waiters();
+            }
         }
     }
 }
@@ -247,12 +273,16 @@ pub fn spawn_channel_clone(
         ssh,
         _jump_keepalive,
         active_channels,
+        channel_closed,
     } = cloner;
     let task_jumps = _jump_keepalive.clone();
     let wake_cb = parts.handle.wake_cb.clone();
     let handle = parts.handle;
     rt.spawn(async move {
-        let _guard = ActiveChannelGuard(active_channels);
+        let _guard = ActiveChannelGuard {
+            active_channels,
+            channel_closed,
+        };
         run_shell_channel(ShellChannelTask {
             handle: ssh,
             cols,
@@ -331,17 +361,46 @@ impl SshSessionHandle {
 }
 
 #[derive(Default)]
-struct SshClientHandler;
+struct SshClientHandler {
+    known_hosts: Option<Arc<KnownHosts>>,
+    check_result: Arc<Mutex<Option<HostKeyCheckResult>>>,
+    host_port: String,
+}
 
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // Host-key policy is accepted for now (known_hosts store is not wired yet).
-        Ok(true)
+        let Some((_algorithm, _base64_key, raw)) = server_key_parts(server_public_key) else {
+            // Cannot extract key parts (e.g. certificate); accept to avoid breaking connections.
+            return Ok(true);
+        };
+        let fingerprint = key_fingerprint(&raw);
+        let host_port = self.host_port.clone();
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(22)),
+            None => (host_port.as_str(), 22),
+        };
+
+        let result = self
+            .known_hosts
+            .as_ref()
+            .map(|kh| kh.check(host, port, server_public_key))
+            .unwrap_or(HostKeyCheckResult::Accepted { fingerprint });
+
+        let _ = self
+            .check_result
+            .lock()
+            .map(|mut r| *r = Some(result.clone()));
+
+        match &result {
+            HostKeyCheckResult::Accepted { .. } | HostKeyCheckResult::Added { .. } => Ok(true),
+            HostKeyCheckResult::RejectedMismatch { .. }
+            | HostKeyCheckResult::RejectedUnknown { .. } => Ok(false),
+        }
     }
 }
 
@@ -462,32 +521,178 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
     Arc::new(config)
 }
 
-async fn open_client(target: &SshTarget) -> Result<client::Handle<SshClientHandler>, String> {
+async fn open_client(target: &SshTarget) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
     let addr = format!("{}:{}", target.host, target.port);
+    let check_result = Arc::new(Mutex::new(None));
+    let handler = SshClientHandler {
+        known_hosts: Some(Arc::new(KnownHosts::new(
+            KnownHosts::default_store().path().clone(),
+            target.host_key_policy,
+        ))),
+        check_result: check_result.clone(),
+        host_port: format!("{}:{}", target.host, target.port),
+    };
+    // If a proxy is configured, connect through it first, then tunnel SSH over the proxy stream.
+    let stream: tokio::net::TcpStream = if let Some(proxy) = &target.proxy {
+        connect_through_proxy(proxy, target.host.as_str(), target.port).await?
+    } else {
+        tokio::net::TcpStream::connect(&addr).await.map_err(|e| format!("connect {addr}: {e}"))?
+    };
     tokio::time::timeout(
         Duration::from_secs(15),
-        client::connect(client_config(target), &addr, SshClientHandler),
+        client::connect_stream(client_config(target), stream, handler),
     )
     .await
-    .map_err(|_| format!("connect {addr}: timed out after 15s"))?
-    .map_err(|e| format!("connect {addr}: {e}"))
+    .map_err(|_| format!("connect {addr} via proxy: timed out after 15s"))?
+    .map_err(|e| format!("connect {addr} via proxy: {e}"))
+    .map(|h| (h, check_result))
+}
+
+/// Connects to `proxy` (socks5://host:port or http://host:port) and tunnels a connection to
+/// `target_host:target_port`. Returns a `tokio::net::TcpStream` that is already connected
+/// through the proxy (the proxy has done the CONNECT/SOCKS5 handshake).
+async fn connect_through_proxy(
+    proxy: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    let (proxy_scheme, proxy_host_port) = if let Some(rest) = proxy.strip_prefix("socks5://") {
+        ("socks5", rest)
+    } else if let Some(rest) = proxy.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(format!("unsupported proxy scheme: {proxy} (use socks5:// or http://)"));
+    };
+    let proxy_stream = tokio::net::TcpStream::connect(proxy_host_port)
+        .await
+        .map_err(|e| format!("connect proxy {proxy_host_port}: {e}"))?;
+
+    match proxy_scheme {
+        "socks5" => socks5_handshake(proxy_stream, target_host, target_port).await,
+        "http" => http_connect_handshake(proxy_stream, target_host, target_port).await,
+        _ => Err(format!("unsupported proxy scheme: {proxy_scheme}")),
+    }
+}
+
+/// Performs a SOCKS5 handshake (no authentication) and returns the tunnelled stream.
+async fn socks5_handshake(
+    mut stream: tokio::net::TcpStream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Greeting: version 5, 1 method, no-auth (0x00)
+    stream.write_all(&[0x05, 0x01, 0x00]).await.map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 2];
+    stream.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    if buf[0] != 0x05 || buf[1] != 0x00 {
+        return Err(format!("socks5 greeting rejected: {:02x?}", &buf));
+    }
+
+    // 2. Connect request: version 5, CMD=CONNECT (0x01), RSV=0x00, ATYP=DOMAINNAME (0x03)
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err("target hostname too long for SOCKS5".to_string());
+    }
+    let mut req = Vec::with_capacity(4 + 1 + host_bytes.len() + 2);
+    req.push(0x05); // VER
+    req.push(0x01); // CMD CONNECT
+    req.push(0x00); // RSV
+    req.push(0x03); // ATYP DOMAINNAME
+    req.push(host_bytes.len() as u8);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).await.map_err(|e| e.to_string())?;
+
+    let mut resp = [0u8; 4];
+    stream.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
+    if resp[0] != 0x05 || resp[1] != 0x00 {
+        return Err(format!("socks5 connect rejected: {:02x?}", &resp));
+    }
+    // Skip the bound address (ATYP + addr + port)
+    let atyp = resp[3];
+    let skip = match atyp {
+        0x01 => 4, // IPv4
+        0x03 => {
+            // Need to read length byte first; we already consumed 4 bytes but ATYP was the 4th.
+            // We need to read the length byte then skip length+2.
+            let mut len_buf = [0u8; 1];
+            stream.read_exact(&mut len_buf).await.map_err(|e| e.to_string())?;
+            len_buf[0] as usize + 2
+        }
+        0x04 => 16, // IPv6
+        _ => return Err(format!("socks5 unexpected ATYP: {atyp:02x}")),
+    };
+    let mut skip_buf = vec![0u8; skip];
+    stream.read_exact(&mut skip_buf).await.map_err(|e| e.to_string())?;
+
+    Ok(stream)
+}
+
+/// Performs an HTTP CONNECT handshake and returns the tunnelled stream.
+async fn http_connect_handshake(
+    mut stream: tokio::net::TcpStream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+
+    // Read response until we see \r\n\r\n
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 512];
+    loop {
+        let n = stream.read(&mut temp).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("proxy closed connection during CONNECT".to_string());
+        }
+        buf.extend_from_slice(&temp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("proxy response too large".to_string());
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(format!("HTTP CONNECT failed: {status_line}"));
+    }
+
+    Ok(stream)
 }
 
 async fn open_client_via_stream<R>(
     target: &SshTarget,
     stream: R,
     label: &str,
-) -> Result<client::Handle<SshClientHandler>, String>
+) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let check_result = Arc::new(Mutex::new(None));
+    let handler = SshClientHandler {
+        known_hosts: Some(Arc::new(KnownHosts::new(
+            KnownHosts::default_store().path().clone(),
+            target.host_key_policy,
+        ))),
+        check_result: check_result.clone(),
+        host_port: label.to_string(),
+    };
     tokio::time::timeout(
         Duration::from_secs(20),
-        client::connect_stream(client_config(target), stream, SshClientHandler),
+        client::connect_stream(client_config(target), stream, handler),
     )
     .await
     .map_err(|_| format!("connect {label} via jump: SSH handshake timed out after 20s"))?
     .map_err(|e| format!("connect {label} via jump: SSH handshake failed: {e}"))
+    .map(|h| (h, check_result))
 }
 
 async fn auth_publickey(
@@ -516,9 +721,22 @@ async fn auth_agent(
     handle: &mut client::Handle<SshClientHandler>,
     user: &str,
 ) -> Result<bool, String> {
-    let mut agent: AgentClient<_> = AgentClient::connect_env()
-        .await
-        .map_err(|e| format!("ssh-agent connect (SSH_AUTH_SOCK): {e}"))?;
+    #[cfg(unix)]
+    let mut agent: AgentClient<tokio::net::UnixStream> = {
+        let path = std::env::var("SSH_AUTH_SOCK")
+            .map_err(|e| format!("SSH_AUTH_SOCK not set: {e}"))?;
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|e| format!("ssh-agent connect (SSH_AUTH_SOCK): {e}"))?;
+        AgentClient::connect(stream)
+    };
+    #[cfg(windows)]
+    let mut agent: AgentClient<pageant::PageantStream> = {
+        let stream = pageant::PageantStream::new()
+            .await
+            .map_err(|e| format!("pageant connect: {e}"))?;
+        AgentClient::connect(stream)
+    };
     let identities = agent
         .request_identities()
         .await
@@ -601,19 +819,20 @@ async fn authenticate_non_interactive_on(
 /// Supports ProxyJump chains via `direct-tcpip` channels.
 async fn connect_and_auth(target: &SshTarget) -> Result<client::Handle<SshClientHandler>, String> {
     let mut keepalive = Vec::new();
-    connect_and_auth_chain(target, &mut keepalive, 0).await
+    let (handle, _check) = connect_and_auth_chain(target, &mut keepalive, 0).await?;
+    Ok(handle)
 }
 
 async fn connect_and_auth_chain(
     target: &SshTarget,
     keepalive: &mut Vec<client::Handle<SshClientHandler>>,
     depth: usize,
-) -> Result<client::Handle<SshClientHandler>, String> {
+) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
     if depth > MAX_JUMP_DEPTH {
         return Err(format!("jump chain exceeds max depth ({MAX_JUMP_DEPTH})"));
     }
     if let Some(jump) = target.jump.as_deref() {
-        let jh = Box::pin(connect_and_auth_chain(jump, keepalive, depth + 1)).await?;
+        let (jh, _jump_check) = Box::pin(connect_and_auth_chain(jump, keepalive, depth + 1)).await?;
         keepalive.push(jh);
         let jh_ref = keepalive.last().expect("just pushed jump handle");
         let label = format!("{}:{}", target.host, target.port);
@@ -624,13 +843,13 @@ async fn connect_and_auth_chain(
         .await
         .map_err(|_| format!("jump direct-tcpip to {label} timed out"))?
         .map_err(|e| format!("jump direct-tcpip to {label} failed: {e}"))?;
-        let mut handle = open_client_via_stream(target, ch.into_stream(), &label).await?;
+        let (mut handle, check_result) = open_client_via_stream(target, ch.into_stream(), &label).await?;
         authenticate_non_interactive_on(&mut handle, target).await?;
-        Ok(handle)
+        Ok((handle, check_result))
     } else {
-        let mut handle = open_client(target).await?;
+        let (mut handle, check_result) = open_client(target).await?;
         authenticate_non_interactive_on(&mut handle, target).await?;
-        Ok(handle)
+        Ok((handle, check_result))
     }
 }
 
@@ -697,7 +916,7 @@ async fn open_authenticated_terminal(
     wake_cb: &WakeCallback,
     keepalive: &mut Vec<client::Handle<SshClientHandler>>,
     depth: usize,
-) -> Result<client::Handle<SshClientHandler>, String> {
+) -> Result<(client::Handle<SshClientHandler>, Arc<Mutex<Option<HostKeyCheckResult>>>), String> {
     if depth > MAX_JUMP_DEPTH {
         return Err(format!("跳板机层级超过上限 ({MAX_JUMP_DEPTH})"));
     }
@@ -710,7 +929,7 @@ async fn open_authenticated_terminal(
             ),
             wake_cb,
         );
-        let jh = Box::pin(open_authenticated_terminal(
+        let (jh, _jump_check) = Box::pin(open_authenticated_terminal(
             jump,
             cmd_rx,
             event_tx,
@@ -742,13 +961,13 @@ async fn open_authenticated_terminal(
             format!("[经跳板机中转连接目标 {label}]\r\n"),
             wake_cb,
         );
-        let mut handle = open_client_via_stream(target, ch.into_stream(), &label).await?;
+        let (mut handle, check_result) = open_client_via_stream(target, ch.into_stream(), &label).await?;
         authenticate_terminal_on(&mut handle, target, cmd_rx, event_tx, wake_cb).await?;
-        Ok(handle)
+        Ok((handle, check_result))
     } else {
-        let mut handle = open_client(target).await?;
+        let (mut handle, check_result) = open_client(target).await?;
         authenticate_terminal_on(&mut handle, target, cmd_rx, event_tx, wake_cb).await?;
-        Ok(handle)
+        Ok((handle, check_result))
     }
 }
 
@@ -1153,7 +1372,14 @@ async fn run_session(
     )
     .await
     {
-        Ok(h) => h,
+        Ok((h, check_result)) => {
+            // Emit host key check result after a successful SSH handshake so the UI can
+            // show a fingerprint toast when a key was newly accepted or warn on mismatch.
+            if let Some(result) = check_result.lock().unwrap().take() {
+                emit(event_tx, TransportEvent::HostKey(result), wake_cb);
+            }
+            h
+        }
         Err(e) => {
             if e.contains("取消") || e.contains("会话已关闭") {
                 emit(event_tx, TransportEvent::Disconnected(e), wake_cb);
@@ -1167,12 +1393,72 @@ async fn run_session(
     let handle_arc = Arc::new(handle);
     let jump_keepalive = Arc::new(jump_handles);
     let active_channels = Arc::new(Mutex::new(1usize));
+    let channel_closed = Arc::new(Notify::new());
     if let Ok(mut slot) = cloner_slot.lock() {
         *slot = Some(SessionCloner {
             rt: tokio::runtime::Handle::current(),
             ssh: handle_arc.clone(),
             _jump_keepalive: jump_keepalive.clone(),
             active_channels: active_channels.clone(),
+            channel_closed: channel_closed.clone(),
+        });
+    }
+
+    // Start local port forwarding listeners (e.g. "8080:localhost:80").
+    for forward_spec in &target.port_forwards {
+        let parts: Vec<&str> = forward_spec.split(':').collect();
+        if parts.len() != 3 {
+            emit(
+                event_tx,
+                TransportEvent::Error(format!("invalid port forward spec: {forward_spec}")),
+                wake_cb,
+            );
+            continue;
+        }
+        let local_port: u16 = match parts[0].parse() {
+            Ok(p) => p,
+            Err(_) => {
+                emit(
+                    event_tx,
+                    TransportEvent::Error(format!("invalid local port in forward spec: {forward_spec}")),
+                    wake_cb,
+                );
+                continue;
+            }
+        };
+        let remote_host = parts[1].to_string();
+        let remote_port: u16 = match parts[2].parse() {
+            Ok(p) => p,
+            Err(_) => {
+                emit(
+                    event_tx,
+                    TransportEvent::Error(format!("invalid remote port in forward spec: {forward_spec}")),
+                    wake_cb,
+                );
+                continue;
+            }
+        };
+        let handle_clone = handle_arc.clone();
+        let wake_cb_clone = wake_cb.clone();
+        let event_tx_clone = event_tx.clone();
+        let event_tx_listener = event_tx.clone();
+        let wake_cb_listener = wake_cb.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_port_forward_listener(
+                local_port,
+                &remote_host,
+                remote_port,
+                handle_clone,
+                event_tx_clone,
+                wake_cb_clone,
+            )
+            .await
+            {
+                let _ = event_tx_listener.send(TransportEvent::Error(format!(
+                    "port forward listener {local_port} stopped: {e}"
+                )));
+                let _ = notify(&wake_cb_listener);
+            }
         });
     }
 
@@ -1193,17 +1479,104 @@ async fn run_session(
         *slot = None;
     }
     // Keep the Tokio runtime (and the shared SSH connection) alive for cloned shell channels
-    // even after the primary tab has been closed.
+    // even after the primary tab has been closed. Wait on a Notify instead of polling.
     loop {
         let alive = active_channels.lock().map(|n| *n > 0).unwrap_or(false);
         if !alive {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        channel_closed.notified().await;
     }
     let _ = handle_arc
         .disconnect(Disconnect::ByApplication, "bye", "en")
         .await;
+}
+
+/// Runs a local TCP listener that forwards connections through the SSH session to
+/// `remote_host:remote_port`. Each accepted local connection opens a direct-tcpip channel
+/// on the SSH session.
+async fn run_port_forward_listener(
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+    handle: Arc<client::Handle<SshClientHandler>>,
+    event_tx: std::sync::mpsc::Sender<TransportEvent>,
+    wake_cb: WakeCallback,
+) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+        .await
+        .map_err(|e| format!("bind 127.0.0.1:{local_port}: {e}"))?;
+    emit(
+        &event_tx,
+        TransportEvent::Output(
+            format!("\x1b[32m[port forward] listening 127.0.0.1:{local_port} -> {remote_host}:{remote_port}\x1b[0m\r\n").into_bytes(),
+        ),
+        &wake_cb,
+    );
+    loop {
+        let (mut local_stream, peer_addr) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                emit(
+                    &event_tx,
+                    TransportEvent::Error(format!("port forward accept error: {e}")),
+                    &wake_cb,
+                );
+                continue;
+            }
+        };
+        let handle_clone = handle.clone();
+        let event_tx_clone = event_tx.clone();
+        let wake_cb_clone = wake_cb.clone();
+        let rh = remote_host.to_string();
+        let rp = remote_port;
+        tokio::spawn(async move {
+            match handle_clone
+                .channel_open_direct_tcpip(&rh, rp as u32, &peer_addr.to_string(), 0u32)
+                .await
+            {
+                Ok(mut remote_channel) => {
+                    let mut remote_writer = remote_channel.make_writer();
+                    let mut remote_reader = remote_channel.make_reader();
+                    let mut local_buf = [0u8; 65536];
+                    let mut remote_buf = [0u8; 65536];
+                    loop {
+                        tokio::select! {
+                            // local -> remote
+                            res = local_stream.read(&mut local_buf) => {
+                                match res {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if let Err(_) = remote_writer.write_all(&local_buf[..n]).await { break; }
+                                        if let Err(_) = remote_writer.flush().await { break; }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            // remote -> local
+                            res = remote_reader.read(&mut remote_buf) => {
+                                match res {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if let Err(_) = local_stream.write_all(&remote_buf[..n]).await { break; }
+                                        if let Err(_) = local_stream.flush().await { break; }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    emit(
+                        &event_tx_clone,
+                        TransportEvent::Error(format!("port forward channel open failed: {e}")),
+                        &wake_cb_clone,
+                    );
+                }
+            }
+        });
+    }
 }
 
 struct ShellChannelTask {
