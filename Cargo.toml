@@ -1,6 +1,6 @@
 [package]
 name = "zzzterm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["zzzdong <kuwater@163.com>"]
 description = "Cross-platform SSH terminal built with Rune, alacritty_terminal and russh, featuring SFTP, ZMODEM, MFA/OTP and ProxyJump support"

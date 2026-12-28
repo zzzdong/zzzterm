@@ -459,3 +459,165 @@ fn sidebar_single_click_selects_double_click_connects() {
         }
     });
 }
+
+#[test]
+fn terminal_cursor_blinks_when_idle() {
+    isolate_config("cursor-blink");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.update(|s, _| {
+        s.settings.cursor_blink = true;
+        s.open_offline_tab("blink", "user@127.0.0.1:22", b"$ ");
+    });
+
+    let caret_visible = |rt: &mut rune::Runtime<zzzterm::model::AppState>, dt: f64| {
+        rt.frame_snapshot(dt)
+            .snapshot
+            .commands
+            .iter()
+            .any(|c| matches!(c, rune::PaintCommand::Caret { .. }))
+    };
+
+    // Half-period is 1 / (2 * 1.6) ≈ 0.3125s; 0.0 -> on, 0.32 -> off, 0.64 -> on.
+    assert!(caret_visible(&mut rt, 0.0), "caret starts visible");
+    assert!(
+        !caret_visible(&mut rt, 0.32),
+        "caret must hide on blink-off phase (poll must repaint when idle)"
+    );
+    assert!(
+        caret_visible(&mut rt, 0.32),
+        "caret must return on blink-on phase"
+    );
+
+    // Disabling blink keeps a solid caret regardless of phase.
+    rt.update(|s, _| s.settings.cursor_blink = false);
+    assert!(
+        caret_visible(&mut rt, 0.32),
+        "caret stays solid when blink is disabled"
+    );
+    // Default is a solid cursor (like PuTTY): no blink phase hides it.
+    assert!(!zzzterm::model::SettingsState::default().cursor_blink);
+}
+
+#[test]
+fn terminal_caret_aligns_with_measured_text_advance() {
+    isolate_config("caret-align");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.update(|s, _| {
+        s.settings.cursor_blink = true;
+        s.settings.font_size = 16.0;
+        s.open_offline_tab("align", "user@127.0.0.1:22", b"user@host:~$ ");
+    });
+    let metrics = zzzterm::theme::terminal_font_metrics(
+        &rt.state.settings.font_family,
+        rt.state.settings.font_size,
+    );
+    assert!((metrics.advance + metrics.tracking - metrics.cell_w).abs() < 1e-3);
+    assert!((metrics.cell_w - rt.state.settings.terminal_cell_w()).abs() < 1e-3);
+
+    let frame = rt.frame_snapshot(0.0).snapshot;
+    let caret_x = frame
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            rune::PaintCommand::Caret { rect, .. } => Some(rect[0]),
+            _ => None,
+        })
+        .expect("caret visible");
+    let mut origin_x = None;
+    let mut last_visible_end = None;
+    for c in &frame.commands {
+        if let rune::PaintCommand::Text(run) = c
+            && run.key.as_deref() == Some("terminal-grid")
+            && run.line_index == 0
+        {
+            origin_x = Some(run.baseline_origin[0]);
+            for cl in &run.clusters {
+                if !run.display[cl.bytes.clone()].trim().is_empty() {
+                    last_visible_end = Some(run.baseline_origin[0] + cl.x + cl.advance);
+                }
+            }
+        }
+    }
+    let origin_x = origin_x.expect("terminal grid row 0 text");
+    let last_visible_end = last_visible_end.expect("visible prompt glyphs");
+    // Prompt "user@host:~$ " occupies 13 columns; the caret sits at column 13.
+    assert!(
+        (caret_x - origin_x - 13.0 * metrics.cell_w).abs() < 0.5,
+        "caret x={caret_x}, origin={origin_x}, cell_w={}",
+        metrics.cell_w
+    );
+    // Only the single trailing prompt space separates the last glyph from the caret.
+    assert!(
+        (caret_x - last_visible_end - metrics.cell_w).abs() < 0.5,
+        "caret x={caret_x}, last glyph end={last_visible_end}, cell_w={}",
+        metrics.cell_w
+    );
+    snap(&mut rt, "terminal_caret_aligned");
+}
+
+#[test]
+fn terminal_mixed_cjk_and_ascii() {
+    isolate_config("caret-cjk");
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.update(|s, _| {
+        s.settings.cursor_blink = false;
+        s.settings.font_size = 16.0;
+        s.open_offline_tab(
+            "cjk",
+            "user@127.0.0.1:22",
+            "user@host:~$ 你好 world".as_bytes(),
+        );
+    });
+    let (cursor_col, cell_w) = {
+        let tab = rt.state.active_tab().unwrap();
+        (tab.term.cursor.0, rt.state.settings.terminal_cell_w())
+    };
+    let frame = rt.frame_snapshot(0.0).snapshot;
+    let caret_x = frame
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            rune::PaintCommand::Caret { rect, .. } => Some(rect[0]),
+            _ => None,
+        })
+        .expect("caret visible");
+    let grid_x = frame.commands.iter().find_map(|c| match c {
+        rune::PaintCommand::Text(run)
+            if run.key.as_deref() == Some("terminal-grid") && run.line_index == 0 =>
+        {
+            Some(run.baseline_origin[0])
+        }
+        _ => None,
+    });
+    // "user@host:~$ " = 13 columns, "你好" = 4 columns, " world" = 6 -> cursor at col 23.
+    assert_eq!(cursor_col, 23, "VT cursor column must count CJK cells as 2");
+    assert!(
+        (caret_x - grid_x.unwrap() - f32::from(cursor_col) * cell_w).abs() < 0.5,
+        "caret x={caret_x}, cursor_col={cursor_col}, cell_w={cell_w}"
+    );
+    let grid_x = grid_x.unwrap();
+    let cjk_cells: Vec<(f32, f32)> = frame
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            rune::PaintCommand::Text(run)
+                if run.line_index == 0
+                    && run.key.as_deref() == Some("terminal-grid")
+                    && run.resolved_family.contains("CJK") =>
+            {
+                Some((
+                    run.baseline_origin[0] - grid_x,
+                    run.clusters.first().map_or(0.0, |cl| cl.advance),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    // Wide chars are pinned to columns 13 and 15 (2 cells each) so fallback font
+    // advances can't shift the following ASCII columns or the caret.
+    assert_eq!(cjk_cells.len(), 2, "both CJK glyphs are pinned cells");
+    assert!((cjk_cells[0].0 - 13.0 * cell_w).abs() < 0.5);
+    assert!((cjk_cells[1].0 - 15.0 * cell_w).abs() < 0.5);
+    assert!(cjk_cells.iter().all(|(_, adv)| *adv <= 2.0 * cell_w + 0.5));
+    snap(&mut rt, "terminal_mixed_cjk_ascii");
+}

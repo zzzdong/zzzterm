@@ -173,7 +173,7 @@ impl Default for SettingsState {
             check_updates: true,
             sort_by_recent: false,
             export_include_secrets: false,
-            cursor_blink: true,
+            cursor_blink: false,
             cursor_shape_idx: 0,
             font_family: crate::theme::MONO_STACK.to_string(),
             font_size: 14.0,
@@ -259,7 +259,7 @@ impl SettingsState {
 
     /// Effective terminal cell width used by both `El::grid` and layout measurement.
     pub fn terminal_cell_w(&self) -> f32 {
-        theme::CELL_W * (self.font_size / theme::FONT_SIZE)
+        theme::terminal_font_metrics(&self.font_family, self.font_size).cell_w
     }
 
     /// Effective terminal cell height used by both `El::grid` and layout measurement.

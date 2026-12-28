@@ -14,7 +14,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor, Rgb};
-use rune::{Color, Family, GridRow, Span, TextStyle};
+use rune::{Color, GridRow, Span, TextStyle};
 
 #[derive(Clone, Copy)]
 pub struct VtSize {
@@ -201,10 +201,7 @@ impl VtTerm {
             on_pty_write: on_pty_write_arc.clone(),
         };
         let term = Term::new(term_config, &size, proxy);
-        let style = TextStyle::new(font_size, 400.0)
-            .lh(cell_h)
-            .mono()
-            .family(Family::intern(&font_family));
+        let style = Self::make_style(&font_family, font_size, cell_h);
         Self {
             term,
             parser: Processor::new(),
@@ -250,16 +247,15 @@ impl VtTerm {
                 .update_history(scrollback_lines as usize);
             changed = true;
         }
-        if (self.font_size - font_size).abs() > f32::EPSILON
+        let style = Self::make_style(&font_family, font_size, cell_h);
+        if self.style != style
+            || (self.font_size - font_size).abs() > f32::EPSILON
             || (self.cell_h - cell_h).abs() > f32::EPSILON
             || self.font_family != font_family
         {
             self.font_size = font_size;
             self.cell_h = cell_h;
-            self.style = TextStyle::new(font_size, 400.0)
-                .lh(cell_h)
-                .mono()
-                .family(Family::intern(&font_family));
+            self.style = style;
             self.font_family = font_family;
             changed = true;
         }
@@ -503,23 +499,22 @@ impl VtTerm {
         self.dirty.set(true);
     }
 
+    fn make_style(font_family: &str, font_size: f32, cell_h: f32) -> TextStyle {
+        let tracking = crate::theme::terminal_font_metrics(font_family, font_size).tracking;
+        crate::theme::terminal_text_style(font_family, font_size, cell_h, tracking)
+    }
+
     pub fn set_font_metrics(&mut self, font_size: f32, cell_h: f32) {
         self.font_size = font_size;
         self.cell_h = cell_h;
-        self.style = TextStyle::new(font_size, 400.0)
-            .lh(cell_h)
-            .mono()
-            .family(Family::intern(&self.font_family));
+        self.style = Self::make_style(&self.font_family, font_size, cell_h);
         self.dirty.set(true);
     }
 
     pub fn set_font_family(&mut self, font_family: &str) {
         if self.font_family != font_family {
             self.font_family = font_family.to_string();
-            self.style = TextStyle::new(self.font_size, 400.0)
-                .lh(self.cell_h)
-                .mono()
-                .family(Family::intern(font_family));
+            self.style = Self::make_style(font_family, self.font_size, self.cell_h);
             self.dirty.set(true);
         }
     }

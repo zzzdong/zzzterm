@@ -1,7 +1,9 @@
 //! Theme tokens and appearance helpers from `docs/ui.md` (Tokyo Night).
 
+use std::cell::RefCell;
+
 use anomaly_rune_ui::DensityProfile;
-use rune::Color;
+use rune::{Color, Family, TextStyle};
 
 use crate::model::ColorScheme;
 
@@ -177,8 +179,87 @@ pub const MONO_STACK: &str =
     "JetBrains Mono, Fira Code, Cascadia Code, SF Mono, Menlo, Consolas, IBM Plex Mono, monospace";
 
 pub const FONT_SIZE: f32 = 14.0;
+/// Fallback cell geometry when the resolved font has no measurable advance yet.
 pub const CELL_W: f32 = 8.4;
 pub const CELL_H: f32 = 19.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalFontMetrics {
+    /// Natural advance of one narrow glyph in points.
+    pub advance: f32,
+    /// Cell width in points, rounded to a whole point so grid edges stay crisp.
+    pub cell_w: f32,
+    /// Tracking that makes `advance + tracking == cell_w`.
+    pub tracking: f32,
+}
+
+const METRIC_CACHE_CAP: usize = 16;
+type MetricKey = (usize, u32, u64);
+
+rune::tls::thread_local! {
+    static TERM_METRICS: RefCell<Vec<(MetricKey, TerminalFontMetrics)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Measures the terminal font's real advance and derives the cell width and tracking.
+///
+/// The grid draws the caret, fills, and hit-testing at `col * cell_w`, while text is
+/// laid out at the font's natural advance. Setting `tracking = cell_w - advance`
+/// on the grid's `TextStyle` keeps both in lockstep for any installed font.
+pub fn terminal_font_metrics(font_family: &str, font_size: f32) -> TerminalFontMetrics {
+    let size = font_size.max(1.0);
+    let family = Family::intern(font_family);
+    let family_addr = match family {
+        Family::Named(list) => list.as_ptr().addr(),
+        _ => 0,
+    };
+    let key = (family_addr, size.to_bits(), rune::text::font_epoch());
+    if let Some(m) =
+        TERM_METRICS.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, m)| *m))
+    {
+        return m;
+    }
+    let style = terminal_text_style(font_family, size, CELL_H, 0.0);
+    let advance = rune::text::advance("MMMMMMMMMM", style) / 10.0;
+    let advance = if advance.is_finite() && advance > 1.0 {
+        advance
+    } else {
+        CELL_W * (size / FONT_SIZE)
+    };
+    let cell_w = advance.round().max(1.0);
+    let m = TerminalFontMetrics {
+        advance,
+        cell_w,
+        tracking: cell_w - advance,
+    };
+    TERM_METRICS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(slot) = c.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = m;
+        } else {
+            if c.len() >= METRIC_CACHE_CAP {
+                c.remove(0);
+            }
+            c.push((key, m));
+        }
+    });
+    m
+}
+
+/// The terminal grid's text style: disables ligatures and applies measured tracking so
+/// every glyph lands on its own cell.
+pub fn terminal_text_style(
+    font_family: &str,
+    font_size: f32,
+    cell_h: f32,
+    tracking: f32,
+) -> TextStyle {
+    TextStyle::new(font_size, 400.0)
+        .lh(cell_h)
+        .features("'calt' 0, 'liga' 0")
+        .tracking(tracking)
+        .family(Family::intern(font_family))
+}
 
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);

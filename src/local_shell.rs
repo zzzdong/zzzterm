@@ -65,8 +65,12 @@ impl LocalShell {
         output_tx: UnboundedSender<Vec<u8>>,
         output_rx: UnboundedReceiver<Vec<u8>>,
     ) -> Result<Self, String> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
         let mut cmd = Command::new(&shell);
+        // A GUI-subsystem process spawning cmd.exe/powershell otherwise gets a
+        // visible console window; keep the shell purely inside our VT grid.
+        cmd.creation_flags(CREATE_NO_WINDOW);
         if shell.contains("powershell") || shell.contains("pwsh") {
             cmd.arg("-NoExit")
                 .arg("-Command")

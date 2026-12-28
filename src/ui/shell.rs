@@ -1558,7 +1558,7 @@ pub fn terminal_body(s: &AppState, p: Paint, pal: Palette) -> El {
         body = body.child(card);
     }
 
-    let blink_on = !s.settings.cursor_blink || ((s.now * 1.6).rem_euclid(1.0)) < 0.5;
+    let blink_on = s.cursor_blink_on();
     let cell_w = s.settings.terminal_cell_w();
     let cell_h = s.settings.terminal_cell_h();
     let left_grid = term_grid_el(tab, pal, "", cell_w, cell_h, blink_on, tab_id, false);

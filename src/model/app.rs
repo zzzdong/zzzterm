@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anomaly_rune_ui::{DensityProfile, MenuState, PaletteState, ToastHost};
-use rune::{Color, TextEdit, Tx, Waker};
+use rune::{Color, TextEdit, Tx, WakeKey, Waker};
 
 use crate::known_hosts::HostKeyPolicy;
 use crate::theme::{self, ThemeMode};
@@ -39,6 +39,12 @@ pub struct MainState {
     pub drag_target: Option<DragTarget>,
 }
 
+/// Caret blink frequency (Hz) and duty cycle of the "on" phase.
+const CURSOR_BLINK_HZ: f64 = 1.6;
+const CURSOR_BLINK_ON_DUTY: f64 = 0.5;
+/// Keyed wake that drives caret phase transitions even while the terminal is idle.
+const CURSOR_BLINK_WAKE: WakeKey = WakeKey::new(0x7a7a_7465_726d_626c);
+
 pub struct AppState {
     pub main: MainState,
     pub settings: SettingsState,
@@ -57,6 +63,10 @@ pub struct AppState {
     /// Last measured terminal viewport size in character cells; applied to all open tabs.
     pub term_viewport_cells: (u16, u16),
     pub now: f64,
+    /// Last observed caret blink phase; used to trigger a repaint on phase flips.
+    pub blink_on: bool,
+    /// Last observed font epoch; re-applies terminal appearance when fonts finish loading.
+    font_epoch: u64,
     pub terminal_focused: bool,
     pub next_host_id: HostId,
     pub next_tab_id: TabId,
@@ -121,6 +131,8 @@ impl AppState {
             search_edit: TextEdit::new(""),
             term_viewport_cells: (DEFAULT_COLS, DEFAULT_LINES),
             now: 0.0,
+            blink_on: true,
+            font_epoch: 0,
             terminal_focused: true,
             next_host_id,
             next_tab_id: 1,
@@ -2888,9 +2900,43 @@ impl AppState {
         false
     }
 
+    /// Whether the terminal caret should be drawn at the current logical clock.
+    pub fn cursor_blink_on(&self) -> bool {
+        !self.settings.cursor_blink
+            || ((self.now * CURSOR_BLINK_HZ).rem_euclid(1.0)) < CURSOR_BLINK_ON_DUTY
+    }
+
+    /// Logical-clock time of the next blink phase boundary after `now`.
+    fn next_cursor_blink_deadline(now: f64) -> f64 {
+        let phase = (now * CURSOR_BLINK_HZ).rem_euclid(1.0);
+        let until_flip = if phase < CURSOR_BLINK_ON_DUTY {
+            CURSOR_BLINK_ON_DUTY - phase
+        } else {
+            1.0 - phase
+        };
+        now + (until_flip / CURSOR_BLINK_HZ).max(0.001)
+    }
+
     pub fn pump(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.now = now;
         let mut changed = false;
+        // Rune only commits a view when poll returns true, so blink phases must
+        // both arm a wake and report the state flip here.
+        let blink_on = self.cursor_blink_on();
+        changed |= blink_on != self.blink_on;
+        self.blink_on = blink_on;
+        if self.settings.cursor_blink && self.active_tab().is_some() {
+            tx.wake_at_key(CURSOR_BLINK_WAKE, Self::next_cursor_blink_deadline(now));
+        } else {
+            tx.cancel_wake(CURSOR_BLINK_WAKE);
+        }
+        // Measured cell width depends on the resolved font; refresh styles when fonts load.
+        let font_epoch = rune::text::font_epoch();
+        if font_epoch != self.font_epoch {
+            self.font_epoch = font_epoch;
+            self.sync_appearance();
+            changed = true;
+        }
         let host_map: Vec<(TabId, HostId)> = self
             .main
             .hosts
