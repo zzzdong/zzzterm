@@ -596,6 +596,8 @@ fn terminal_mixed_cjk_and_ascii() {
         "caret x={caret_x}, cursor_col={cursor_col}, cell_w={cell_w}"
     );
     let grid_x = grid_x.unwrap();
+    // Identify pinned cells by their glyphs rather than fallback font name:
+    // Linux may resolve "Noto Sans CJK SC", Windows "Microsoft YaHei", etc.
     let cjk_cells: Vec<(f32, f32)> = frame
         .commands
         .iter()
@@ -603,7 +605,9 @@ fn terminal_mixed_cjk_and_ascii() {
             rune::PaintCommand::Text(run)
                 if run.line_index == 0
                     && run.key.as_deref() == Some("terminal-grid")
-                    && run.resolved_family.contains("CJK") =>
+                    && run.clusters.first().is_some_and(|cl| {
+                        matches!(&run.display[cl.bytes.clone()], "你" | "好")
+                    }) =>
             {
                 Some((
                     run.baseline_origin[0] - grid_x,
