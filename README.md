@@ -4,7 +4,7 @@
 ![Rust Edition](https://img.shields.io/badge/Rust-Edition%202024-orange)
 [![Version](https://img.shields.io/badge/version-0.1.2-blue)](https://github.com/zzzdong/zzzterm/releases/tag/v0.1.2)
 
-基于 [Rune](https://github.com/anomalyco/rune) 构建的现代化 SSH 终端，以 [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 作为 VT 解析引擎、[`russh`](https://crates.io/crates/russh) 作为纯 Rust SSH 传输层，支持 **SFTP**、**ZMODEM**、**交互式登录 / MFA 二次验证**、**ProxyJump 跳板机**、**工作区持久化**、**`~/.ssh/config` 导入**、**分屏**、**鼠标选区**、**滚轮回溯**与**全缓冲搜索**。UI 采用 `anomaly-rune-ui` 组件与 Tokyo Night 配色，终端使用 Rune `El::grid` 直接渲染宽字符、emoji 与 256 色内容。
+基于 [Rune](https://github.com/anomalyco/rune) 构建的现代化 SSH 终端，以 [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 作为 VT 解析引擎、[`russh`](https://crates.io/crates/russh) 作为纯 Rust SSH 传输层，支持 **SFTP**、**ZMODEM**、**交互式登录 / MFA 二次验证**、**ProxyJump 跳板机**、**`-L`/`-R`/`-D` 端口与动态转发**、**Agent 转发**、**凭据加密库**、**工作区持久化**、**`~/.ssh/config` 导入**、**分屏**、**鼠标选区**、**滚轮回溯**、**全缓冲搜索**、**GBK/GB18030/Big5 等传统编码**与**括号粘贴/多行粘贴确认**。UI 采用 `anomaly-rune-ui` 组件与 Tokyo Night 配色，终端使用 Rune `El::grid` 直接渲染宽字符、emoji 与 256 色内容。
 
 仓库地址：<https://github.com/zzzdong/zzzterm>
 
@@ -39,22 +39,25 @@ cargo build --release --locked
   - 支持从 `~/.ssh/config` 导入主机（`Host` / `HostName` / `User` / `Port` / `IdentityFile` / `ProxyJump`，自动跳过通配符块并按 host+port+user 去重）；设置中可自定义 SSH 配置路径。
   - **快速连接**：侧栏输入 `[user@]host[:port]` 回车即开临时标签（不写入主机列表）。
   - **最近连接排序**（设置开关）与侧栏**已连接数量**显示；侧栏实时搜索过滤；命令面板可搜索主机并执行常用操作。
-  - **工作区 JSON 导出**（默认脱敏，可选包含敏感信息）。
+  - **工作区 JSON 导出**（默认脱敏，可选包含敏感信息）；**known_hosts 可视化管理**（设置中查看/删除条目）、首次连接未知主机密钥**指纹确认**，可选严格拒绝或自动接受。
 - **SSH 连接与认证**
-  - 支持密码、私钥（含加密私钥 passphrase 提示）、`ssh-agent` 认证。
-  - 每主机可配置 Keepalive、严格/自动接受主机密钥、连接后启动命令、代理与端口转发。
+  - 支持密码、私钥（含加密私钥 passphrase 提示）、`ssh-agent` / Windows Pageant 认证。
+  - 每主机可配置 Keepalive、主机密钥策略（确认 / 严格 / 自动接受）、连接后启动命令、代理与端口转发。
+  - **凭据加密库**：勾选记住密码后凭据写入 `secrets.conf`，工作区文件不保存明文密码；Windows 使用 DPAPI 按用户加密（Unix/macOS 暂以 `0600` 文件回退）。
   - 终端内联**交互式登录**：密码或私钥口令留空时直接在终端界面中提示输入（密码不回显，支持 UTF-8 退格、`Ctrl+C` 取消）。
   - **MFA / 2FA / OTP 多阶段认证**：按服务端 `remaining_methods` 顺序与 `partial_success` 状态驱动；支持密码验证通过后追加动态口令、keyboard-interactive 空 prompts banner 轮、OTP 输错原地重试，以及 JumpServer 风格的多轮“密码 → MFA 码”提示。
-  - **ProxyJump 跳板机**：支持 `[user@]host[:port]` 跳板配置（含 IPv6），经 `direct-tcpip` 通道 + `connect_stream` 端到端加密连接目标机；支持最多 4 层嵌套跳板，跳板连接在所有克隆会话存活期间自动保活。
-  - **代理与端口转发**：支持 `socks5://host:port` / `http://host:port` 代理，以及本地端口转发 `local_port:remote_host:remote_port`。
+  - **ProxyJump 跳板机**：支持 `[user@]host[:port]` 跳板配置（含 IPv6），经 `direct-tcpip` 通道 + `connect_stream` 端到端加密连接目标机；支持最多 4 层嵌套跳板，跳板连接在所有克隆会话存活期间自动保活；跳板机支持独立密码/私钥/Agent 认证。
+  - **代理与端口转发**：支持带认证的 `socks5://[user:pass@]host:port` / `http://[user:pass@]host:port` 代理；本地端口转发 `-L`（`8080:host:80` 或 `L:bind:port:host:port`）、远程转发 `-R`（`R:[bind:]port:local_host:local_port`）、动态 SOCKS5 代理 `-D`（`D:[bind:]port`）；**Agent 转发**在开启后通过 `auth-agent-req@openssh.com` 将本机 agent 暴露给远端会话。
   - **JumpServer 堡垒机双模式**：既可直连堡垒机地址登录后在交互式资产菜单中用键盘选机，也可配置为 ProxyJump 穿透内网目标。
 - **终端与 Tab 管理**
-  - `alacritty_terminal` xterm-256color VT 解析，Rune `El::grid` 渲染（宽字符/emoji 使用 pinned cells，保留背景色与文本样式）。
+  - `alacritty_terminal` xterm-256color VT 解析，Rune `El::grid` 渲染（宽字符/emoji 使用 pinned cells，保留背景色与文本样式；支持删除线/双下划线/点线/虚线/波浪线装饰与终端 Bell 视觉提示）。
+  - **编码**：支持 UTF-8 及 GBK / GB18030 / GB2312 / Big5 / Shift_JIS 等传统编码（`encoding_rs` 流式解码输出并按编码转换输入），设置实时生效。
+  - **括号粘贴与多行粘贴确认**：应用启用 DECSET 2004 时粘贴自动包裹 `ESC[200~...ESC[201~`；粘贴多行文本前弹出确认对话框展示预览与行数。
   - **滚轮回溯与滚动条**：滚轮浏览滚动缓冲历史，右侧滚动条可点击/拖动跳转，键盘输入或粘贴时自动回到底部提示符。
   - **鼠标选区**：正向/反向/多行拖拽选区，双击选词、三击选行，拖出上下边缘自动滚动；`Ctrl+Shift+C` 或右键菜单复制；`Ctrl+Shift+A` 全选可见屏幕并高亮。
-  - **`Ctrl+F` 终端搜索**：覆盖可见屏幕与整个回滚缓冲，匹配高亮、`Enter` / `Shift+Enter` / 按钮跳转并自动滚动定位。
-  - **OSC 8 超链接**：带样式的超链接可用 `Ctrl/Cmd+点击` 在系统浏览器打开。
-  - **应用鼠标模式**：vim/tmux 等程序开启鼠标上报（DECSET 1000/1002/1003，SGR 优先）时点击/拖动/滚轮透传给应用，按住 `Shift` 强制使用本地选区/历史滚动。
+  - **`Ctrl+F` 终端搜索**：覆盖可见屏幕与整个回滚缓冲，匹配高亮在输出刷新后保持，`Enter` / `Shift+Enter` / 按钮跳转并自动滚动定位。
+  - **OSC 8 超链接**：带样式的超链接可用 `Ctrl/Cmd+点击` 在系统浏览器打开（仅允许 `http/https` scheme）。
+  - **应用鼠标模式**：vim/tmux 等程序开启鼠标上报（DECSET 1000/1002/1003，SGR 优先）时点击/拖动/滚轮/右中键按下与松开透传给应用，按住 `Shift` 强制使用本地选区/历史滚动。
   - **分屏**：同一 SSH 会话上打开独立 channel 的左右窗格，各自搜索/滚动/选择/粘贴，点击或 `Ctrl+Shift+←/→` 切换焦点；窗格尺寸独立自适应。
   - **本地终端**：支持新建本地 shell 标签页（Windows `cmd`/PowerShell，Unix `$SHELL`）。
   - **会话恢复与重连**：设置开启“启动时恢复上次会话”后自动恢复上次标签顺序、标题、活动标签、本地终端与分屏布局；连接错误/断开时显示带原因的横幅与“重新连接”按钮（重连建立新 SSH 会话并明确提示原滚动历史不保留）。
@@ -72,11 +75,12 @@ cargo build --release --locked
   - 终端字体族、字号（与网格布局测量同步）、默认前景/背景色随主题与配色实时应用到已打开标签；回滚缓冲行数可实时调整且保留当前屏幕内容；光标闪烁偏好生效。
   - 新连接默认的 Keepalive 与严格主机密钥校验由设置控制，每主机配置可覆盖。
   - 界面缩放通过全局缩放覆盖标题栏、侧栏、弹窗、状态栏与终端网格。
-  - SFTP 传输并发上限（1–8，超出排队）、覆盖策略（每次询问 / 直接覆盖 / 跳过）、默认下载目录；SSH 配置路径与工作区 JSON 导出（脱敏选项）。
+  - SFTP 传输并发上限（1–8，超出排队）、覆盖策略（每次询问 / 直接覆盖 / 跳过）、默认下载目录（可编辑并自动持久化）、已知主机密钥管理；SSH 配置路径、Agent 转发、严格主机密钥默认值与工作区 JSON 导出（脱敏选项）。
 - **SFTP 文件管理**（独立子系统通道，不影响终端通道读循环）
   - 同一 SSH 会话上独立的 SFTP subsystem channel 与独立事件循环。
-  - 远程目录浏览、面包屑导航、文件选择与多选（Ctrl/Cmd/Shift 点击）、上传 / 下载 / 取消、独立传输队列与进度显示；支持新建远程目录、重命名、删除（确认弹窗）。
-  - 传输并发上限生效：超出的任务显示“排队中”，按完成/失败/取消依次派发；与 ZMODEM 仍保持双向互斥。
+  - 远程目录浏览、面包屑导航、文件选择与多选（Ctrl/Cmd/Shift 点击）、上传 / 下载 / 取消、独立传输队列与进度显示；支持新建远程目录、重命名、**移动到…**、**递归删除目录**、**修改权限（chmod 八进制）**（确认弹窗）。
+  - 上传/下载先写临时文件，完成后原子替换目标；取消或失败不会损坏已有同名文件；上传前基于远端 `try_exists` 检测覆盖，未确认时拒绝覆盖。
+  - 支持**本地目录递归上传**（自动创建远端父目录）；传输并发上限生效：超出的任务显示“排队中”，按完成/失败/取消依次派发；与 ZMODEM 仍保持双向互斥。
 - **ZMODEM 传输**（与 SFTP 在 UI 层互斥）
   - 在 shell 输出流中无阻塞嗅探 `ZRQINIT` / `ZRINIT` 帧头（跨 chunk 保持匹配），shell 通道本身从不因文件传输阻塞。
   - `zmodem2` sans-I/O 状态机运行在独立 Tokio 任务中，终端上方独立卡片显示进度、速度与取消操作。
@@ -92,7 +96,7 @@ cargo build --release --locked
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │ UI 层 (Rune / anomaly-rune-ui)                               │
-│ src/ui/*  +  src/model.rs                                    │
+│ src/ui/*  +  src/model/*.rs                                  │
 │ El::grid 渲染 GridRow · 键盘/鼠标/右键/布局事件 → channel 命令 │
 └───────────────┬───────────────────────────▲─────────────────┘
                 │ TransportCommand           │ TransportEvent / Waker
@@ -120,14 +124,15 @@ cargo build --release --locked
 | `src/model/` | 按职责拆分的应用模型：`hosts.rs`（主机/文件夹）、`settings.rs`、`form.rs`、`dialogs.rs`、`sftp.rs`、`terminal.rs`、`app.rs`（`AppState` 迁移与 `pump`） |
 | `src/store.rs` | 跨平台配置目录与主机/文件夹工作区持久化（`workspace.conf`） |
 | `src/ssh_config.rs` | `~/.ssh/config` 导入解析器 |
-| `src/known_hosts.rs` | known_hosts 校验/记录与指纹格式 |
+| `src/secrets.rs` | 主机凭据库（Windows DPAPI 加密 / Unix `0600` 回退），工作区脱敏 |
+| `src/known_hosts.rs` | known_hosts 校验/记录与指纹格式、Ask 待确认结果、条目列表与删除 |
 | `src/local_shell.rs` | 本地 shell 进程桥接（Windows `cmd`/PowerShell、Unix `$SHELL`） |
 | `src/trigger.rs` | 触发器/宏/脚本数据结构与正则匹配引擎 |
-| `src/ui/` | `shell.rs`（主窗口/侧栏/Tab/终端/SFTP/状态栏）、`new_conn.rs`（连接编辑弹窗）、`settings.rs`（设置弹窗）、`prompt.rs`（名称输入弹窗）、`confirm.rs`（覆盖/删除确认弹窗）、`keys.rs`（按键编码） |
+| `src/ui/` | `shell.rs`（主窗口/侧栏/Tab/终端/SFTP/状态栏）、`new_conn.rs`（连接编辑弹窗）、`settings.rs`（设置弹窗）、`prompt.rs`（名称输入弹窗）、`confirm.rs`（覆盖/删除/主机密钥确认弹窗）、`known_hosts.rs`（known_hosts 管理弹窗）、`keys.rs`（按键编码） |
 | `src/theme.rs` | Tokyo Night 调色板、密度与字号指标 |
 | `src/headless.rs` | 无头 CPU PNG 渲染与 element tree 导出工具 |
 | `examples/grid_bench.rs` | 200×60 `El::grid` 混合 ASCII / 宽字符 / pinned 场景帧耗时基准 |
-| `scripts/` | 本地隔离测试 sshd 启动脚本（user + mount namespace 提供真实 PTY） |
+| `scripts/` | Docker/Podman 隔离测试 sshd 镜像与启动脚本（提供真实 PTY / SFTP / lrzsz） |
 | `docs/roadmap.md` | 项目定位、差距矩阵、架构重构方向与分阶段路线图 |
 | `docs/ui.md` | 界面布局规格 |
 
@@ -195,16 +200,17 @@ cargo build --release --offline
 
 ### 配置文件位置
 
-- 工作区（主机与文件夹）：`~/.config/zzzterm/workspace.conf`
+- 工作区（主机与文件夹）：`~/.config/zzzterm/workspace.conf`（不保存明文凭据）
 - 会话恢复数据：`~/.config/zzzterm/session.conf`
+- 凭据库：`~/.config/zzzterm/secrets.conf`（Windows DPAPI 加密；Unix 0600）
+- 已知主机密钥管理：设置 → SSH → “管理 known_hosts…”，文件 `~/.config/zzzterm/known_hosts`（可用 `ZZZTERM_KNOWN_HOSTS` 覆盖）
 - 工作区 JSON 导出：`~/.config/zzzterm/workspace-export.json`
 - 应用设置：`~/.config/zzzterm/settings.conf`
-- 主机密钥：`~/.config/zzzterm/known_hosts`（可用 `ZZZTERM_KNOWN_HOSTS` 覆盖）
 - 可用 `ZZZTERM_CONFIG_DIR` 环境变量重定向配置目录。Windows 未设置 `HOME` 时回退 `USERPROFILE/.config/zzzterm` 或 `APPDATA/zzzterm`。
 
 ### ZMODEM 使用方式
 
-1. **下载（远端 `sz`）**：在远端 shell 执行 `sz <file>`，终端自动识别 `ZRQINIT` 并弹出 ZMODEM 传输卡片自动接收，文件保存到默认下载目录 `~/Downloads`（基于 `HOME` 环境变量解析；与 SFTP 默认下载目录一致）。
+1. **下载（远端 `sz`）**：在远端 shell 执行 `sz <file>`，终端自动识别 `ZRQINIT` 并弹出 ZMODEM 传输卡片自动接收，文件保存到默认下载目录（默认 `~/Downloads`，可在设置 → 传输中修改；与 SFTP 默认下载目录一致）。
 2. **上传（远端 `rz`）**：在远端 shell 执行 `rz`，识别 `ZRINIT` 后卡片进入待发送状态，在输入框填入本地文件路径点击“发送文件”即可。
 3. 传输过程中 SFTP 面板的上传/下载按钮自动禁用（互斥保护）。
 
@@ -248,11 +254,11 @@ cargo run --release --example grid_bench
 
 详细路线图、对标差距矩阵与架构重构方向见 [`docs/roadmap.md`](docs/roadmap.md)。当前主要限制：
 
-- **Agent 转发**：设置中的“Agent 转发”已接入 shell 通道的 `auth-agent-req@openssh.com` 请求（Windows 为 Pageant，Unix 为 `SSH_AUTH_SOCK`）；`-R` 远程转发与 `-D` 动态 SOCKS5 转发已支持（转发规格：`L:...` / `R:...` / `D:...`）；X11 转发尚未提供。
+- **X11 转发与转发状态面板**：`-L`/`-R`/`-D`、Agent 转发与代理认证已支持；X11 转发与独立转发状态面板尚未提供。
 - **光标形状**：受 Rune `El::grid` 能力限制，目前仅渲染块状光标；线/下划线光标偏好会被保存，计划在后续补齐。
 - **自动重连**：当前为一次性“重新连接”按钮/命令（明确提示建立新会话），自动重试策略与重连后保留旧滚动缓冲尚未实现。
-- **SFTP 进阶操作**：已支持新建目录/重命名/移动/删除（目录递归删除）/修改权限（chmod）/多选/覆盖策略/并发排队；拖拽上传下载、本地双栏浏览器、内置编辑保存与断点续传计划在后续补齐。
-- **应用鼠标模式**：支持左键点击/拖动/滚轮透传与 SGR/X10 编码；右/中键透传与更多厂商私有模式计划在 P2 补齐。
+- **SFTP 进阶操作**：已支持新建目录/重命名/移动/目录递归删除/修改权限（chmod）/多选/覆盖策略/并发排队/本地目录递归上传；拖拽上传下载、本地/远端双栏浏览器、远端目录递归下载、断点续传/失败重试、内置编辑保存与远端过滤/书签计划在后续补齐。
+- **应用鼠标模式**：支持左/右/中键按下与松开、滚轮与 SGR/X10 编码及左键拖动透传；更多厂商私有鼠标模式计划在后续补齐。
 - **触发器管理界面**：触发器引擎与单元测试已内置，但设置/管理 UI 与持久化尚未提供。
 - **键位与编码**：快捷键页面为只读；终端支持 UTF-8 与 GBK/GB18030/Big5/Shift_JIS 等 legacy 编码（通过 `encoding_rs`），设置实时生效。
 - **凭据存储**：工作区文件不再保存密码/口令；勾选“保存密码到本机凭据库”的主机凭据写入 `secrets.conf`，Windows 使用 DPAPI 按用户加密，Unix/macOS 暂以 `0600` 权限文件作为回退（后续接入系统密钥链）；JSON 导出默认脱敏。

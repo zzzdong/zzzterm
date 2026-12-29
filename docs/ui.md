@@ -141,16 +141,18 @@ NewConnectionWindow (ModalPanel, width 520)
 │   │   └── Field 用户名 (text)
 │   ├── Section "认证方式"
 │   │   ├── AuthTabs: [密码, 私钥, SSH Agent] (Segmented)
-│   │   ├── 密码模式: Field 密码 (password) + Checkbox "保存到系统密钥链"
+│   │   ├── 密码模式: Field 密码 (password) + Checkbox "保存密码到本机凭据库（加密）"
 │   │   ├── 私钥模式: KeyRow (路径输入 + 浏览按钮) + Field 口令 (password, 可选)
 │   │   └── Agent 模式: 提示文本 "使用 ssh-agent 中的密钥"
 │   └── Section "高级选项"
 │       ├── AdvancedToggle (▸ 高级选项)
 │       └── AdvancedPanel (默认折叠)
-│           ├── Field 代理 (SOCKS5 / HTTP)
-│           ├── Field 本地端口转发
+│           ├── Field 跳板机 (ProxyJump) / 跳板机密码 / 跳板机私钥路径与口令
+│           ├── Field 代理 (socks5/http，支持 user:pass@)
+│           ├── Field 端口转发 (-L/-R/-D，多条用 ; 分隔)
 │           ├── Checkbox 保持连接 (Keepalive 30s)
-│           ├── Checkbox 首次连接自动接受主机密钥
+│           ├── Checkbox 首次连接自动接受主机密钥（不询问）
+│           ├── Checkbox 严格校验主机密钥（拒绝未知主机）
 │           └── Field 启动命令
 └── Footer (border-top)
     ├── Left: Button "测试连接" + TestStatus
@@ -172,9 +174,14 @@ struct NewConnectionForm {
     key_passphrase: String,
     advanced_open: bool,
     proxy: String,
+    jump_spec: String,
+    jump_password: String,
+    jump_key_path: String,
+    jump_key_passphrase: String,
     port_forward: String,
     keepalive: bool,
     accept_unknown_host: bool,
+    strict_host_key: bool,
     startup_command: String,
     test_status: TestStatus, // Idle | Testing | Ok | Failed(String)
 }
@@ -194,7 +201,7 @@ enum TestStatus { Idle, Testing, Ok, Failed(String) }
 | `save_and_connect.click()` | 校验后写入 `hosts` 并打开新 Tab 发起连接 |
 | `cancel.click()` | 关闭窗口，丢弃未保存内容（若已修改，`ConfirmButton` 二次确认） |
 
-**校验规则**：`host` 非空；`port` 1–65535；`username` 非空；`Password` 模式密码非空；`PrivateKey` 模式路径非空且文件存在。错误用 `field_error(p, key, msg)` 在字段下方折叠展开，不抖窗口。
+**校验规则**：`host` 非空；`port` 1–65535；`username` 非空；`Password` 模式密码可留空（连接时终端内交互输入）；`PrivateKey` 模式路径支持 `~` 展开且文件存在（口令可交互输入）。主机密钥策略三态：自动接受 / 询问指纹确认（默认，通过 `ConfirmDialog` 展示指纹）/ 严格拒绝。错误用 `field_error(p, key, msg)` 在字段下方折叠展开，不抖窗口。
 
 ---
 
@@ -244,9 +251,9 @@ enum Section { General, Appearance, Terminal, Ssh, Transfer, Shortcuts, About }
 
 - **通用**：启动时恢复上次会话、关闭行为、默认 shell、更新检查。
 - **外观**：主题、密度、缩放、状态栏、毛玻璃侧栏、侧栏宽度。
-- **终端**：字体族、字号、行高、光标样式（块/线/下划线）、闪烁、滚动缓冲行数、配色方案。
-- **SSH**：默认密钥路径、known_hosts 策略、Keepalive 间隔、默认端口、Agent 转发。
-- **传输**：SFTP 并发数、ZMODEM 启用开关、默认下载目录、覆盖策略。
+- **终端**：字体族、字号、行高、光标样式（块/线/下划线，Rune 网格当前仅渲染块状）、闪烁、滚动缓冲行数、配色方案、编码（UTF-8/GBK/GB18030/Big5 等）、本地终端 Shell。
+- **SSH**：默认密钥路径、known_hosts 策略与“管理 known_hosts…”弹窗、Keepalive 间隔、默认端口、Agent 转发。
+- **传输**：SFTP 并发数、ZMODEM 启用开关、默认下载目录（可编辑）、覆盖策略。
 - **快捷键**：只读表格，`kbd` 样式展示；后续可加录制（复用 `ShortcutRecorder`）。
 - **关于**：app mark、版本、build、更新状态（`StatusPill`）、链接。
 
