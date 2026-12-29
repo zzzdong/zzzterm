@@ -722,6 +722,9 @@ fn proxyjump_interactive_bastion_password_then_target_password_and_otp() {
             port: servers.bastion_port,
             username: "jumpuser".into(),
             password: String::new(), // interactive jump password
+            auth: AuthMethod::Password,
+            key_path: String::new(),
+            key_passphrase: String::new(),
         });
         h.status = HostStatus::Disconnected;
         h.open_tab = None;

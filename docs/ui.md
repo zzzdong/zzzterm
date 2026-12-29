@@ -83,7 +83,6 @@ struct TabState {
     title: String,
     conn: ConnectionStatus,  // Disconnected | Connecting | Connected | Error
     term: TermHandle,        // alacritty_terminal::Term
-    sftp_enabled: bool,
     split: bool,
 }
 

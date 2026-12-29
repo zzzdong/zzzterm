@@ -442,6 +442,7 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                                 .width(Some(120.0))
                                 .on_edit(|s: &mut AppState| {
                                     s.settings.encoding = s.settings.encoding_edit.text.clone();
+                                    s.sync_appearance();
                                     &mut s.settings.encoding_edit
                                 })
                                 .build(p.k),
@@ -474,7 +475,7 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
             )
             .row(
                 SettingsRow::new("row-known-hosts", "严格主机密钥校验")
-                    .description("新连接默认值：启用后拒绝未记录在 known_hosts 中的主机密钥")
+                    .description("新连接默认：关闭时首次连接会弹窗确认指纹并保存；启用后拒绝未记录在 known_hosts 中的主机密钥")
                     .switch(s.settings.strict_host_key, |s: &mut AppState, on| {
                         s.settings.strict_host_key = on;
                     })
@@ -489,13 +490,29 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                     .build(p),
             )
             .row(
+                SettingsRow::new("row-known-hosts-manage", "已保存主机密钥")
+                    .description("查看或删除 known_hosts 条目")
+                    .control(
+                        Button::new("管理 known_hosts…")
+                            .size(anomaly_rune_ui::ButtonSize::Small)
+                            .tone(ButtonTone::GhostMuted)
+                            .key("settings-known-hosts")
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                s.known_hosts_open = true;
+                                tx.instant();
+                            })
+                            .build(p),
+                    )
+                    .build(p),
+            )
+            .row(
                 SettingsRow::new("row-default-port", "默认端口")
                     .control(text("22").font(p.meta()).color(p.muted()))
                     .build(p),
             )
             .row(
                 SettingsRow::new("row-agent-forward", "Agent 转发")
-                    .description("计划中：当前仅支持使用本机 ssh-agent 认证")
+                    .description("连接后请求 auth-agent 转发，使远端可使用本机 ssh-agent/Pageant")
                     .switch(s.settings.agent_forwarding, |s: &mut AppState, on| {
                         s.settings.agent_forwarding = on;
                     })

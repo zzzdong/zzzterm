@@ -273,11 +273,12 @@ impl TermHandle {
     }
 
     pub fn send_input(&self, bytes: Vec<u8>) {
+        let encoded = self.vt.encode_input(&bytes);
         if let Some(session) = &self.session {
-            session.send_input(bytes.clone());
+            session.send_input(encoded.clone());
         }
         if let Some(shell) = &self.local_shell {
-            shell.send_input(&bytes);
+            shell.send_input(&encoded);
         }
     }
 
@@ -350,6 +351,14 @@ impl TermHandle {
 
     pub fn has_pointer_selection(&self) -> bool {
         self.vt.has_pointer_selection()
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.vt.bracketed_paste()
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        self.vt.take_bell()
     }
 
     /// Returns (display_offset, history_size, visible_lines) for scrollbar rendering.
@@ -613,6 +622,7 @@ pub(crate) fn apply_term_style(
         search_match_bg: palette.warning.alpha(0.32),
         search_current_bg: palette.accent.alpha(0.62),
         scrollback_lines: settings.scrollback_lines,
+        encoding: settings.encoding.clone(),
     });
 }
 

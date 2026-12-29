@@ -5,6 +5,7 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
@@ -15,7 +16,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor, Rgb};
-use rune::{Color, GridRow, Span, TextStyle};
+use rune::{Color, GridRow, Span, TextDecoration, TextStyle};
 
 #[derive(Clone, Copy)]
 pub struct VtSize {
@@ -39,12 +40,15 @@ impl Dimensions for VtSize {
 
 struct Proxy {
     on_pty_write: Arc<dyn Fn(String) + Send + Sync>,
+    bell: Arc<AtomicBool>,
 }
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(text) = event {
-            (self.on_pty_write)(text);
+        match event {
+            Event::PtyWrite(text) => (self.on_pty_write)(text),
+            Event::Bell => self.bell.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
 }
@@ -69,6 +73,20 @@ pub struct TermAppearance {
     pub search_match_bg: Color,
     pub search_current_bg: Color,
     pub scrollback_lines: u32,
+    pub encoding: String,
+}
+
+/// Resolves a configured encoding label (e.g. `GBK`, `GB18030`, `Big5`) to encoding_rs.
+pub fn resolve_encoding(label: &str) -> &'static encoding_rs::Encoding {
+    let trimmed = label.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("utf-8")
+        || trimmed.eq_ignore_ascii_case("utf8")
+    {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::Encoding::for_label(trimmed.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+    }
 }
 
 /// A search match in the terminal buffer (scrollback + visible screen).
@@ -130,6 +148,11 @@ pub struct VtTerm {
     sel_mode: SelectionMode,
     search_match_bg: Color,
     search_current_bg: Color,
+    /// Legacy input/output encoding (UTF-8 or names resolved by `encoding_rs`).
+    encoding_label: String,
+    encoding: &'static encoding_rs::Encoding,
+    decoder: encoding_rs::Decoder,
+    bell_pending: Arc<AtomicBool>,
     /// Search highlights indexed by absolute grid line: `(col, width, is_current)`.
     search_highlights: BTreeMap<i32, Vec<(u16, u16, bool)>>,
     /// Set to `true` whenever the VT contents or style may have changed.
@@ -198,8 +221,10 @@ impl VtTerm {
             ..Default::default()
         };
         let on_pty_write_arc = Arc::new(on_pty_write);
+        let bell_pending = Arc::new(AtomicBool::new(false));
         let proxy = Proxy {
             on_pty_write: on_pty_write_arc.clone(),
+            bell: bell_pending.clone(),
         };
         let term = Term::new(term_config, &size, proxy);
         let style = Self::make_style(&font_family, font_size, cell_h);
@@ -221,6 +246,10 @@ impl VtTerm {
             sel_mode: SelectionMode::Simple,
             search_match_bg: default_search_match_bg(),
             search_current_bg: default_search_current_bg(),
+            encoding_label: "UTF-8".to_string(),
+            encoding: encoding_rs::UTF_8,
+            decoder: encoding_rs::UTF_8.new_decoder_without_bom_handling(),
+            bell_pending,
             search_highlights: BTreeMap::new(),
             dirty: StdCell::new(true),
             cached: RefCell::new(None),
@@ -238,8 +267,13 @@ impl VtTerm {
             search_match_bg,
             search_current_bg,
             scrollback_lines,
+            encoding,
         } = appearance;
         let mut changed = false;
+        if self.encoding_label != encoding {
+            self.set_encoding(&encoding);
+            changed = true;
+        }
         if self.scrollback_lines != scrollback_lines {
             self.scrollback_lines = scrollback_lines;
             self.term
@@ -491,6 +525,16 @@ impl VtTerm {
         ]
     }
 
+    /// Returns true when the focused application enabled DECSET 2004 bracketed paste.
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Consumes a pending terminal bell event.
+    pub fn take_bell(&self) -> bool {
+        self.bell_pending.swap(false, Ordering::Relaxed)
+    }
+
     pub fn cols(&self) -> u16 {
         self.cols
     }
@@ -499,8 +543,39 @@ impl VtTerm {
         self.lines
     }
 
+    /// Selects the terminal legacy encoding (resets the streaming decoder).
+    pub fn set_encoding(&mut self, label: &str) {
+        let resolved = resolve_encoding(label);
+        if self.encoding_label != label || !std::ptr::eq(self.encoding, resolved) {
+            self.encoding_label = label.to_string();
+            self.encoding = resolved;
+            self.decoder = resolved.new_decoder_without_bom_handling();
+            self.dirty.set(true);
+        }
+    }
+
+    /// Converts UTF-8 terminal input (keyboard/paste text) into the configured encoding.
+    pub fn encode_input(&self, bytes: &[u8]) -> Vec<u8> {
+        if std::ptr::eq(self.encoding, encoding_rs::UTF_8) {
+            return bytes.to_vec();
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => self.encoding.encode(text).0.into_owned(),
+            Err(_) => bytes.to_vec(),
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
+        if std::ptr::eq(self.encoding, encoding_rs::UTF_8) {
+            self.parser.advance(&mut self.term, bytes);
+        } else {
+            // decode_to_string writes into the String's spare capacity, so reserve enough.
+            let mut text = String::with_capacity(bytes.len().saturating_mul(3).max(16));
+            let _ = self.decoder.decode_to_string(bytes, &mut text, false);
+            if !text.is_empty() {
+                self.parser.advance(&mut self.term, text.as_bytes());
+            }
+        }
         // Absolute grid line numbers may shift when output scrolls history; the caller
         // recomputes highlights after output, so invalidate stale ones immediately.
         self.clear_search_highlights();
@@ -858,6 +933,29 @@ impl VtTerm {
 
         let default_color = rune_color(self.default_fg);
         let mut spans: Vec<Span> = Vec::new();
+        let mut decorations: Vec<TextDecoration> = Vec::new();
+        use rune::text::{DecorationLine, DecorationStyle};
+        let underline_style = |f: Flags| -> DecorationStyle {
+            if f.contains(Flags::DOUBLE_UNDERLINE) {
+                DecorationStyle::Double
+            } else if f.contains(Flags::UNDERCURL) {
+                DecorationStyle::Wavy
+            } else if f.contains(Flags::DOTTED_UNDERLINE) {
+                DecorationStyle::Dotted
+            } else if f.contains(Flags::DASHED_UNDERLINE) {
+                DecorationStyle::Dashed
+            } else {
+                DecorationStyle::Solid
+            }
+        };
+        let has_extra_underline = |f: Flags| {
+            f.intersects(
+                Flags::DOUBLE_UNDERLINE
+                    | Flags::UNDERCURL
+                    | Flags::DOTTED_UNDERLINE
+                    | Flags::DASHED_UNDERLINE,
+            )
+        };
 
         // Style spans over narrow columns (skip wide columns and their spacers).
         let mut c = 0;
@@ -867,18 +965,26 @@ impl VtTerm {
                 continue;
             }
             let start_col = c;
+            let f = flags_per_col[c];
             let fg = resolved_fg[c];
-            let bold = flags_per_col[c].contains(Flags::BOLD);
-            let italic = flags_per_col[c].contains(Flags::ITALIC);
-            let underline = flags_per_col[c].contains(Flags::UNDERLINE) || link_per_col[c];
+            let bold = f.contains(Flags::BOLD);
+            let italic = f.contains(Flags::ITALIC);
+            let extra_underline = has_extra_underline(f);
+            let underline = (f.contains(Flags::UNDERLINE) && !extra_underline) || link_per_col[c];
+            let strike = f.contains(Flags::STRIKEOUT);
+            let ustyle = underline_style(f);
             let mut end_col = c + 1;
             while end_col < cols
                 && !flags_per_col[end_col].intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
                 && resolved_fg[end_col] == fg
                 && flags_per_col[end_col].contains(Flags::BOLD) == bold
                 && flags_per_col[end_col].contains(Flags::ITALIC) == italic
-                && (flags_per_col[end_col].contains(Flags::UNDERLINE) || link_per_col[end_col])
+                && ((flags_per_col[end_col].contains(Flags::UNDERLINE)
+                    && !has_extra_underline(flags_per_col[end_col]))
+                    || link_per_col[end_col])
                     == underline
+                && underline_style(flags_per_col[end_col]) == ustyle
+                && flags_per_col[end_col].contains(Flags::STRIKEOUT) == strike
             {
                 end_col += 1;
             }
@@ -896,6 +1002,19 @@ impl VtTerm {
                     span = span.underline(rune_color(fg));
                 }
                 spans.push(span);
+                if extra_underline {
+                    let mut deco = TextDecoration::new(start_b..end_b, DecorationLine::Underline)
+                        .style(ustyle)
+                        .color(rune_color(fg));
+                    if ustyle == DecorationStyle::Solid {
+                        deco = deco.solid();
+                    }
+                    decorations.push(deco);
+                }
+                if strike {
+                    decorations
+                        .push(TextDecoration::strikethrough(start_b..end_b).color(rune_color(fg)));
+                }
             }
             c = end_col;
         }
@@ -903,6 +1022,9 @@ impl VtTerm {
         let mut row = GridRow::new(line_text, spans, self.style)
             .color(default_color)
             .byte_order(true);
+        if !decorations.is_empty() {
+            row = row.text_decorations(decorations);
+        }
 
         // Pinned wide cells.
         for (col, width, text) in pinned {
@@ -1179,6 +1301,7 @@ mod tests {
             search_match_bg: Color::srgb(0xffcc00).alpha(0.3),
             search_current_bg: Color::srgb(0x3399ff).alpha(0.6),
             scrollback_lines: 40,
+            encoding: "UTF-8".into(),
         });
         assert!(term.history_size() <= 40);
     }
@@ -1238,6 +1361,69 @@ mod tests {
         assert_eq!(
             VtTerm::encode_mouse_report(0, 0, 0, false, false),
             vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+    }
+
+    #[test]
+    fn legacy_encoding_decodes_output_and_encodes_input() {
+        let mut term = make_test_term(20, 3, 50);
+        term.set_encoding("GBK");
+        let (gbk_chinese, _, _) = encoding_rs::GBK.encode("中文测试");
+        // Feed split across chunks to exercise the streaming decoder state.
+        let (a, b) = gbk_chinese.split_at(3);
+        term.feed(a);
+        term.feed(b);
+        let snap = term.snapshot();
+        assert!(
+            snap.text_lines.iter().any(|l| l.contains("中文测试")),
+            "GBK bytes should decode to Chinese: {:?}",
+            snap.text_lines
+        );
+        assert_eq!(
+            term.encode_input("中文".as_bytes()),
+            encoding_rs::GBK.encode("中文").0.into_owned()
+        );
+        // Unknown labels fall back to UTF-8.
+        term.set_encoding("no-such-encoding");
+        assert!(std::ptr::eq(
+            resolve_encoding("no-such-encoding"),
+            encoding_rs::UTF_8
+        ));
+        assert_eq!(resolve_encoding("GB2312").name(), "GBK");
+    }
+
+    #[test]
+    fn bell_bracketed_paste_and_styled_decorations() {
+        let mut term = make_test_term(30, 3, 50);
+        assert!(!term.bracketed_paste());
+        term.feed(b"\x1b[?2004h\x07");
+        assert!(term.bracketed_paste());
+        assert!(term.take_bell());
+        assert!(!term.take_bell());
+
+        term.feed(b"\x1b[9mS\x1b[0m \x1b[4:2mD\x1b[0m \x1b[4:3mW\x1b[0m");
+        let snap = term.snapshot();
+        let decorations = snap.rows[0].decorations();
+        use rune::text::{DecorationLine, DecorationStyle};
+        assert!(
+            decorations
+                .iter()
+                .any(|d| d.decoration_line() == DecorationLine::Strikethrough),
+            "strikethrough should produce a decoration: {decorations:?}"
+        );
+        assert!(
+            decorations.iter().any(|d| {
+                d.decoration_line() == DecorationLine::Underline
+                    && d.decoration_style() == DecorationStyle::Double
+            }),
+            "SGR 4:2 double underline should produce a decoration: {decorations:?}"
+        );
+        assert!(
+            decorations.iter().any(|d| {
+                d.decoration_line() == DecorationLine::Underline
+                    && d.decoration_style() == DecorationStyle::Wavy
+            }),
+            "SGR 4:3 undercurl should produce a spring decoration: {decorations:?}"
         );
     }
 

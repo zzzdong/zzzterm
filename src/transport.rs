@@ -61,12 +61,13 @@ pub struct SshTarget {
     /// Optional proxy: "socks5://host:port" or "http://host:port" (CONNECT method).
     /// When set, the TCP connection to the target host is established through this proxy.
     pub proxy: Option<String>,
-    /// Local port forwarding specifications: "local_port:remote_host:remote_port".
-    /// When set, a local listener accepts connections and tunnels them through the SSH
-    /// session to the specified remote host:port.
+    /// Local/remote/dynamic port forwarding specifications. See `parse_forward_spec` for the
+    /// supported forms (`local_port:host:port`, `L:...`, `R:...`, `D:port`).
     pub port_forwards: Vec<String>,
     /// Optional command sent to the remote shell right after the PTY starts (with `\r`).
     pub startup_command: Option<String>,
+    /// Request SSH agent forwarding (`auth-agent-req@openssh.com`) on shell channels.
+    pub agent_forwarding: bool,
     /// known_hosts path captured on the spawning (UI) thread so per-thread config
     /// overrides are visible to the dedicated transport runtime thread.
     pub known_hosts_path: Option<PathBuf>,
@@ -96,6 +97,7 @@ impl SshTarget {
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            agent_forwarding: false,
             known_hosts_path: None,
             host_key_result: Arc::new(Mutex::new(None)),
         }
@@ -170,6 +172,7 @@ pub enum SftpCommand {
         id: u64,
         local: PathBuf,
         remote: String,
+        overwrite: bool,
     },
     Download {
         id: u64,
@@ -190,6 +193,10 @@ pub enum SftpCommand {
     Remove {
         path: String,
         is_dir: bool,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
     },
 }
 
@@ -238,6 +245,8 @@ struct SessionCloner {
     active_channels: Arc<Mutex<usize>>,
     /// Signaled when `active_channels` drops to zero, so `run_session` can stop polling.
     channel_closed: Arc<Notify>,
+    /// Agent forwarding requested for this session (inherited by cloned channels).
+    agent_forwarding: bool,
 }
 
 struct ActiveChannelGuard {
@@ -345,6 +354,7 @@ pub fn spawn_channel_clone(
         _jump_keepalive,
         active_channels,
         channel_closed,
+        agent_forwarding,
     } = cloner;
     let task_jumps = _jump_keepalive.clone();
     let wake_cb = parts.handle.wake_cb.clone();
@@ -365,6 +375,7 @@ pub fn spawn_channel_clone(
             wake_cb: wake_cb.clone(),
             jump_keepalive: task_jumps,
             startup_command: None,
+            agent_forwarding,
         })
         .await;
         if let Ok(mut guard) = wake_cb.lock() {
@@ -402,8 +413,13 @@ impl SshSessionHandle {
         let _ = self.sftp_tx.send(SftpCommand::List { path });
     }
 
-    pub fn sftp_upload(&self, id: u64, local: PathBuf, remote: String) {
-        let _ = self.sftp_tx.send(SftpCommand::Upload { id, local, remote });
+    pub fn sftp_upload(&self, id: u64, local: PathBuf, remote: String, overwrite: bool) {
+        let _ = self.sftp_tx.send(SftpCommand::Upload {
+            id,
+            local,
+            remote,
+            overwrite,
+        });
     }
 
     pub fn sftp_download(&self, id: u64, remote: String, local: PathBuf, download_root: PathBuf) {
@@ -435,11 +451,125 @@ impl SshSessionHandle {
     }
 }
 
+/// Supported TCP forwarding modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+/// Parsed forwarding specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardSpec {
+    pub kind: ForwardKind,
+    pub bind_host: String,
+    pub listen_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+/// Parses forwarding specs:
+/// - `8080:host:80` / `L:8080:host:80` / `L:bind:8080:host:80`
+/// - `R:2200:127.0.0.1:22` / `R:bind:2200:127.0.0.1:22`
+/// - `D:1080` / `D:bind:1080` (local SOCKS5 proxy over SSH)
+pub fn parse_forward_spec(spec: &str) -> Result<ForwardSpec, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty port forward spec".into());
+    }
+    let mut parts: Vec<&str> = trimmed.split(':').collect();
+    let first = parts[0].trim();
+    let kind = match first.to_ascii_uppercase().as_str() {
+        "L" | "-L" => {
+            parts.remove(0);
+            ForwardKind::Local
+        }
+        "R" | "-R" => {
+            parts.remove(0);
+            ForwardKind::Remote
+        }
+        "D" | "-D" => {
+            parts.remove(0);
+            ForwardKind::Dynamic
+        }
+        _ => ForwardKind::Local,
+    };
+    let parse_port = |s: &str| -> Result<u16, String> {
+        s.trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("invalid port in forward spec: {spec}"))
+    };
+    let valid_host = |h: &str| -> Result<String, String> {
+        let h = h.trim();
+        if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!("invalid host in forward spec: {spec}"));
+        }
+        Ok(h.to_string())
+    };
+    match (kind, parts.as_slice()) {
+        (ForwardKind::Local, [lp, th, tp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: "127.0.0.1".into(),
+            listen_port: parse_port(lp)?,
+            target_host: valid_host(th)?,
+            target_port: parse_port(tp)?,
+        }),
+        (ForwardKind::Local, [bh, lp, th, tp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: valid_host(bh)?,
+            listen_port: parse_port(lp)?,
+            target_host: valid_host(th)?,
+            target_port: parse_port(tp)?,
+        }),
+        (ForwardKind::Remote, [rp, lh, lp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: "127.0.0.1".into(),
+            listen_port: parse_port(rp)?,
+            target_host: valid_host(lh)?,
+            target_port: parse_port(lp)?,
+        }),
+        (ForwardKind::Remote, [bh, rp, lh, lp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: valid_host(bh)?,
+            listen_port: parse_port(rp)?,
+            target_host: valid_host(lh)?,
+            target_port: parse_port(lp)?,
+        }),
+        (ForwardKind::Dynamic, [lp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: "127.0.0.1".into(),
+            listen_port: parse_port(lp)?,
+            target_host: String::new(),
+            target_port: 0,
+        }),
+        (ForwardKind::Dynamic, [bh, lp]) => Ok(ForwardSpec {
+            kind,
+            bind_host: valid_host(bh)?,
+            listen_port: parse_port(lp)?,
+            target_host: String::new(),
+            target_port: 0,
+        }),
+        _ => Err(format!("invalid port forward spec: {spec}")),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RemoteForwardTarget {
+    bind_port: u16,
+    local_host: String,
+    local_port: u16,
+}
+
 #[derive(Default)]
 struct SshClientHandler {
     known_hosts: Option<Arc<KnownHosts>>,
     check_result: Arc<Mutex<Option<HostKeyCheckResult>>>,
     host_port: String,
+    agent_forwarding: bool,
+    remote_forwards: Arc<Vec<RemoteForwardTarget>>,
 }
 
 impl client::Handler for SshClientHandler {
@@ -480,8 +610,92 @@ impl client::Handler for SshClientHandler {
         match &result {
             HostKeyCheckResult::Accepted { .. } | HostKeyCheckResult::Added { .. } => Ok(true),
             HostKeyCheckResult::RejectedMismatch { .. }
-            | HostKeyCheckResult::RejectedUnknown { .. } => Ok(false),
+            | HostKeyCheckResult::RejectedUnknown { .. }
+            | HostKeyCheckResult::PendingConfirmation { .. } => Ok(false),
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(target) = self
+            .remote_forwards
+            .iter()
+            .find(|r| r.bind_port as u32 == connected_port)
+            .cloned()
+        else {
+            drop(reply);
+            return Ok(());
+        };
+        let _ = connected_address;
+        match tokio::net::TcpStream::connect(format_host_port(
+            &target.local_host,
+            target.local_port,
+        ))
+        .await
+        {
+            Ok(mut local) => {
+                reply.accept().await;
+                let mut stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
+                });
+            }
+            Err(_) => {
+                drop(reply);
+            }
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.agent_forwarding {
+            drop(reply);
+            return Ok(());
+        }
+        let Ok(mut agent) = connect_local_agent_stream().await else {
+            drop(reply);
+            return Ok(());
+        };
+        reply.accept().await;
+        let mut stream = channel.into_stream();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
+        });
+        Ok(())
+    }
+}
+
+/// Opens a byte stream to the local SSH agent (Unix `SSH_AUTH_SOCK`, Windows Pageant).
+async fn connect_local_agent_stream()
+-> Result<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>, String> {
+    #[cfg(unix)]
+    {
+        let path =
+            std::env::var("SSH_AUTH_SOCK").map_err(|_| "SSH_AUTH_SOCK not set".to_string())?;
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(stream))
+    }
+    #[cfg(windows)]
+    {
+        let stream = pageant::PageantStream::new()
+            .await
+            .map_err(|e| format!("pageant connect: {e}"))?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -674,6 +888,8 @@ async fn open_client(
         ))),
         check_result: check_result.clone(),
         host_port: format_host_port(&target.host, target.port),
+        agent_forwarding: target.agent_forwarding,
+        remote_forwards: remote_forward_targets(&target.port_forwards),
     };
     // If a proxy is configured, connect through it first, then tunnel SSH over the proxy stream.
     let via_proxy = target.proxy.is_some();
@@ -725,13 +941,43 @@ fn validate_tunnel_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn connect_through_proxy(
-    proxy: &str,
-    target_host: &str,
-    target_port: u16,
-) -> Result<tokio::net::TcpStream, String> {
-    validate_tunnel_host(target_host)?;
-    let (proxy_scheme, proxy_host_port) = if let Some(rest) = proxy.strip_prefix("socks5://") {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyConfig {
+    scheme: &'static str,
+    host_port: String,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port`.
+fn parse_proxy_url(proxy: &str) -> Result<ProxyConfig, String> {
+    let (scheme, rest) = if let Some(rest) = proxy.strip_prefix("socks5://") {
         ("socks5", rest)
     } else if let Some(rest) = proxy.strip_prefix("http://") {
         ("http", rest)
@@ -740,32 +986,165 @@ async fn connect_through_proxy(
             "unsupported proxy scheme: {proxy} (use socks5:// or http://)"
         ));
     };
-    tokio::time::timeout(Duration::from_secs(15), async {
-        let proxy_stream = tokio::net::TcpStream::connect(proxy_host_port)
-            .await
-            .map_err(|e| format!("connect proxy {proxy_host_port}: {e}"))?;
+    let (userinfo, host_port) = match rest.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, rest),
+    };
+    let host_port = host_port.trim();
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid proxy address: {proxy}"));
+    }
+    let (username, password) = match userinfo {
+        Some(info) => {
+            let (u, p) = info.split_once(':').unwrap_or((info, ""));
+            (Some(percent_decode(u)), Some(percent_decode(p)))
+        }
+        None => (None, None),
+    };
+    Ok(ProxyConfig {
+        scheme,
+        host_port: host_port.to_string(),
+        username,
+        password,
+    })
+}
 
-        match proxy_scheme {
-            "socks5" => socks5_handshake(proxy_stream, target_host, target_port).await,
-            "http" => http_connect_handshake(proxy_stream, target_host, target_port).await,
-            _ => Err(format!("unsupported proxy scheme: {proxy_scheme}")),
+fn remote_forward_targets(specs: &[String]) -> Arc<Vec<RemoteForwardTarget>> {
+    Arc::new(
+        specs
+            .iter()
+            .filter_map(|s| parse_forward_spec(s).ok())
+            .filter(|f| f.kind == ForwardKind::Remote)
+            .map(|f| RemoteForwardTarget {
+                bind_port: f.listen_port,
+                local_host: f.target_host,
+                local_port: f.target_port,
+            })
+            .collect(),
+    )
+}
+
+fn base64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn http_connect_request(authority: &str, username: Option<&str>, password: Option<&str>) -> String {
+    let mut head = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if let Some(user) = username {
+        let creds = format!("{user}:{}", password.unwrap_or(""));
+        head.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode_std(creds.as_bytes())
+        ));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+fn socks5_greeting(has_credentials: bool) -> Vec<u8> {
+    if has_credentials {
+        vec![0x05, 0x02, 0x00, 0x02]
+    } else {
+        vec![0x05, 0x01, 0x00]
+    }
+}
+
+fn socks5_auth_request(username: &str, password: &str) -> Result<Vec<u8>, String> {
+    let u = username.as_bytes();
+    let p = password.as_bytes();
+    if u.len() > 255 || p.len() > 255 {
+        return Err("proxy credentials too long for SOCKS5".to_string());
+    }
+    let mut req = Vec::with_capacity(3 + u.len() + p.len());
+    req.push(0x01);
+    req.push(u.len() as u8);
+    req.extend_from_slice(u);
+    req.push(p.len() as u8);
+    req.extend_from_slice(p);
+    Ok(req)
+}
+
+async fn connect_through_proxy(
+    proxy: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    validate_tunnel_host(target_host)?;
+    let cfg = parse_proxy_url(proxy)?;
+    let host_port = cfg.host_port;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let proxy_stream = tokio::net::TcpStream::connect(&host_port)
+            .await
+            .map_err(|e| format!("connect proxy {host_port}: {e}"))?;
+
+        match cfg.scheme {
+            "socks5" => {
+                socks5_handshake(
+                    proxy_stream,
+                    target_host,
+                    target_port,
+                    cfg.username.as_deref(),
+                    cfg.password.as_deref(),
+                )
+                .await
+            }
+            "http" => {
+                http_connect_handshake(
+                    proxy_stream,
+                    target_host,
+                    target_port,
+                    cfg.username.as_deref(),
+                    cfg.password.as_deref(),
+                )
+                .await
+            }
+            _ => Err(format!("unsupported proxy scheme: {}", cfg.scheme)),
         }
     })
     .await
-    .map_err(|_| format!("proxy {proxy_host_port} handshake timed out after 15s"))?
+    .map_err(|_| format!("proxy {host_port} handshake timed out after 15s"))?
 }
 
-/// Performs a SOCKS5 handshake (no authentication) and returns the tunnelled stream.
+/// Performs a SOCKS5 handshake (no-auth or username/password) and returns the tunnelled stream.
 async fn socks5_handshake(
     mut stream: tokio::net::TcpStream,
     target_host: &str,
     target_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
 ) -> Result<tokio::net::TcpStream, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // 1. Greeting: version 5, 1 method, no-auth (0x00)
+    // 1. Greeting: version 5, offered methods (no-auth + username/password when configured).
+    let has_creds = username.is_some();
     stream
-        .write_all(&[0x05, 0x01, 0x00])
+        .write_all(&socks5_greeting(has_creds))
         .await
         .map_err(|e| e.to_string())?;
     let mut buf = [0u8; 2];
@@ -773,8 +1152,30 @@ async fn socks5_handshake(
         .read_exact(&mut buf)
         .await
         .map_err(|e| e.to_string())?;
-    if buf[0] != 0x05 || buf[1] != 0x00 {
+    if buf[0] != 0x05 {
         return Err(format!("socks5 greeting rejected: {:02x?}", buf));
+    }
+    match buf[1] {
+        0x00 => {}
+        0x02 => {
+            let user = username.ok_or_else(|| {
+                "socks5 proxy requested authentication but no credentials provided".to_string()
+            })?;
+            let req = socks5_auth_request(user, password.unwrap_or(""))?;
+            stream.write_all(&req).await.map_err(|e| e.to_string())?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| e.to_string())?;
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                return Err(format!(
+                    "socks5 authentication rejected: {:02x?}",
+                    auth_resp
+                ));
+            }
+        }
+        other => return Err(format!("socks5 greeting rejected: {:02x?}", [0x05, other])),
     }
 
     // 2. Connect request: version 5, CMD=CONNECT (0x01), RSV=0x00, ATYP/address/port.
@@ -818,13 +1219,13 @@ async fn http_connect_handshake(
     mut stream: tokio::net::TcpStream,
     target_host: &str,
     target_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
 ) -> Result<tokio::net::TcpStream, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let authority = format_host_port(target_host, target_port);
-    let request = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-    );
+    let request = http_connect_request(&authority, username, password);
     stream
         .write_all(request.as_bytes())
         .await
@@ -881,6 +1282,8 @@ where
         ))),
         check_result: check_result.clone(),
         host_port: label.to_string(),
+        agent_forwarding: target.agent_forwarding,
+        remote_forwards: remote_forward_targets(&target.port_forwards),
     };
     tokio::time::timeout(
         Duration::from_secs(20),
@@ -1636,69 +2039,105 @@ async fn run_session(
             _jump_keepalive: jump_keepalive.clone(),
             active_channels: active_channels.clone(),
             channel_closed: channel_closed.clone(),
+            agent_forwarding: target.agent_forwarding,
         });
     }
 
-    // Start local port forwarding listeners (e.g. "8080:localhost:80").
+    // Start local/remote/dynamic forwarding configured for this connection.
+    let mut remote_forward_requests: Vec<(String, u32)> = Vec::new();
     for forward_spec in &target.port_forwards {
-        let parts: Vec<&str> = forward_spec.split(':').collect();
-        if parts.len() != 3 {
-            emit(
-                event_tx,
-                TransportEvent::Notice(format!("invalid port forward spec: {forward_spec}")),
-                wake_cb,
-            );
-            continue;
+        let parsed = match parse_forward_spec(forward_spec) {
+            Ok(p) => p,
+            Err(e) => {
+                emit(event_tx, TransportEvent::Notice(e), wake_cb);
+                continue;
+            }
+        };
+        match parsed.kind {
+            ForwardKind::Local => {
+                let handle_clone = handle_arc.clone();
+                let wake_cb_clone = wake_cb.clone();
+                let event_tx_clone = event_tx.clone();
+                let event_tx_listener = event_tx.clone();
+                let wake_cb_listener = wake_cb.clone();
+                let bind_host = parsed.bind_host.clone();
+                let listen_port = parsed.listen_port;
+                let remote_host = parsed.target_host.clone();
+                let remote_port = parsed.target_port;
+                tokio::spawn(async move {
+                    if let Err(e) = run_port_forward_listener(
+                        &bind_host,
+                        listen_port,
+                        &remote_host,
+                        remote_port,
+                        handle_clone,
+                        event_tx_clone,
+                        wake_cb_clone,
+                    )
+                    .await
+                    {
+                        let _ = event_tx_listener.send(TransportEvent::Notice(format!(
+                            "port forward listener {listen_port} stopped: {e}"
+                        )));
+                        notify(&wake_cb_listener);
+                    }
+                });
+            }
+            ForwardKind::Dynamic => {
+                let handle_clone = handle_arc.clone();
+                let wake_cb_clone = wake_cb.clone();
+                let event_tx_clone = event_tx.clone();
+                let event_tx_listener = event_tx.clone();
+                let wake_cb_listener = wake_cb.clone();
+                let bind_host = parsed.bind_host.clone();
+                let listen_port = parsed.listen_port;
+                tokio::spawn(async move {
+                    if let Err(e) = run_dynamic_socks5_listener(
+                        &bind_host,
+                        listen_port,
+                        handle_clone,
+                        event_tx_clone,
+                        wake_cb_clone,
+                    )
+                    .await
+                    {
+                        let _ = event_tx_listener.send(TransportEvent::Notice(format!(
+                            "dynamic SOCKS5 listener {listen_port} stopped: {e}"
+                        )));
+                        notify(&wake_cb_listener);
+                    }
+                });
+            }
+            ForwardKind::Remote => {
+                match handle_arc
+                    .tcpip_forward(parsed.bind_host.clone(), parsed.listen_port as u32)
+                    .await
+                {
+                    Ok(port) => {
+                        remote_forward_requests.push((parsed.bind_host.clone(), port));
+                        emit(
+                            event_tx,
+                            TransportEvent::Output(
+                                format!(
+                                    "\x1b[32m[remote forward] {}:{port} -> {}:{}\x1b[0m\r\n",
+                                    parsed.bind_host, parsed.target_host, parsed.target_port
+                                )
+                                .into_bytes(),
+                            ),
+                            wake_cb,
+                        );
+                    }
+                    Err(e) => emit(
+                        event_tx,
+                        TransportEvent::Notice(format!(
+                            "remote forward {}:{} failed: {e}",
+                            parsed.bind_host, parsed.listen_port
+                        )),
+                        wake_cb,
+                    ),
+                }
+            }
         }
-        let local_port: u16 = match parts[0].parse() {
-            Ok(p) => p,
-            Err(_) => {
-                emit(
-                    event_tx,
-                    TransportEvent::Notice(format!(
-                        "invalid local port in forward spec: {forward_spec}"
-                    )),
-                    wake_cb,
-                );
-                continue;
-            }
-        };
-        let remote_host = parts[1].to_string();
-        let remote_port: u16 = match parts[2].parse() {
-            Ok(p) => p,
-            Err(_) => {
-                emit(
-                    event_tx,
-                    TransportEvent::Notice(format!(
-                        "invalid remote port in forward spec: {forward_spec}"
-                    )),
-                    wake_cb,
-                );
-                continue;
-            }
-        };
-        let handle_clone = handle_arc.clone();
-        let wake_cb_clone = wake_cb.clone();
-        let event_tx_clone = event_tx.clone();
-        let event_tx_listener = event_tx.clone();
-        let wake_cb_listener = wake_cb.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_port_forward_listener(
-                local_port,
-                &remote_host,
-                remote_port,
-                handle_clone,
-                event_tx_clone,
-                wake_cb_clone,
-            )
-            .await
-            {
-                let _ = event_tx_listener.send(TransportEvent::Notice(format!(
-                    "port forward listener {local_port} stopped: {e}"
-                )));
-                notify(&wake_cb_listener);
-            }
-        });
     }
 
     run_shell_channel(ShellChannelTask {
@@ -1712,11 +2151,15 @@ async fn run_session(
         wake_cb: wake_cb.clone(),
         jump_keepalive: jump_keepalive.clone(),
         startup_command: target.startup_command.clone(),
+        agent_forwarding: target.agent_forwarding,
     })
     .await;
 
     if let Ok(mut slot) = cloner_slot.lock() {
         *slot = None;
+    }
+    for (bind_host, port) in remote_forward_requests {
+        let _ = handle_arc.cancel_tcpip_forward(bind_host, port).await;
     }
     // Keep the Tokio runtime (and the shared SSH connection) alive for cloned shell channels
     // even after the primary tab has been closed. Wait on a Notify instead of polling.
@@ -1736,6 +2179,7 @@ async fn run_session(
 /// `remote_host:remote_port`. Each accepted local connection opens a direct-tcpip channel
 /// on the SSH session.
 async fn run_port_forward_listener(
+    bind_host: &str,
     local_port: u16,
     remote_host: &str,
     remote_port: u16,
@@ -1743,13 +2187,13 @@ async fn run_port_forward_listener(
     event_tx: std::sync::mpsc::Sender<TransportEvent>,
     wake_cb: WakeCallback,
 ) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+    let listener = tokio::net::TcpListener::bind((bind_host, local_port))
         .await
-        .map_err(|e| format!("bind 127.0.0.1:{local_port}: {e}"))?;
+        .map_err(|e| format!("bind {bind_host}:{local_port}: {e}"))?;
     emit(
         &event_tx,
         TransportEvent::Output(
-            format!("\x1b[32m[port forward] listening 127.0.0.1:{local_port} -> {remote_host}:{remote_port}\x1b[0m\r\n").into_bytes(),
+            format!("\x1b[32m[port forward] listening {bind_host}:{local_port} -> {remote_host}:{remote_port}\x1b[0m\r\n").into_bytes(),
         ),
         &wake_cb,
     );
@@ -1819,6 +2263,180 @@ async fn run_port_forward_listener(
     }
 }
 
+#[cfg(test)]
+/// Parses a SOCKS5 CONNECT request (starting at `VER CMD RSV ATYP`), returning
+/// `(target_host, target_port, consumed_bytes)`.
+fn parse_socks5_connect_request(buf: &[u8]) -> Result<(String, u16, usize), String> {
+    if buf.len() < 4 || buf[0] != 0x05 || buf[1] != 0x01 || buf[2] != 0x00 {
+        return Err("unsupported SOCKS5 request".to_string());
+    }
+    let (host, addr_len) = match buf[3] {
+        0x01 => {
+            if buf.len() < 10 {
+                return Err("truncated SOCKS5 IPv4 request".to_string());
+            }
+            (
+                std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]).to_string(),
+                4,
+            )
+        }
+        0x04 => {
+            if buf.len() < 22 {
+                return Err("truncated SOCKS5 IPv6 request".to_string());
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            (std::net::Ipv6Addr::from(octets).to_string(), 16)
+        }
+        0x03 => {
+            let len = *buf.get(4).ok_or_else(|| "truncated domain".to_string())? as usize;
+            let start = 5;
+            let end = start + len;
+            if buf.len() < end + 2 || len == 0 {
+                return Err("truncated SOCKS5 domain request".to_string());
+            }
+            let host = String::from_utf8(buf[start..end].to_vec())
+                .map_err(|_| "invalid SOCKS5 domain".to_string())?;
+            if validate_tunnel_host(&host).is_err() {
+                return Err("invalid SOCKS5 target host".to_string());
+            }
+            (host, len + 1)
+        }
+        other => return Err(format!("unsupported SOCKS5 ATYP: {other}")),
+    };
+    let port_off = 4 + addr_len;
+    let port = u16::from_be_bytes([buf[port_off], buf[port_off + 1]]);
+    Ok((host, port, port_off + 2))
+}
+
+async fn socks5_server_read_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<(String, u16), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut head = [0u8; 2];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| e.to_string())?;
+    if head[0] != 0x05 {
+        return Err("not SOCKS5".into());
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    stream
+        .read_exact(&mut methods)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !methods.contains(&0x00) {
+        let _ = stream.write_all(&[0x05, 0xff]).await;
+        return Err("no acceptable SOCKS5 auth method".into());
+    }
+    stream
+        .write_all(&[0x05, 0x00])
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| e.to_string())?;
+    if hdr[0] != 0x05 || hdr[1] != 0x01 || hdr[2] != 0x00 {
+        return Err("unsupported SOCKS5 command".into());
+    }
+    let atyp = hdr[3];
+    let host = match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+            std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            stream.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+            std::net::Ipv6Addr::from(b).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut b = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+            let host = String::from_utf8(b).map_err(|_| "invalid SOCKS5 domain".to_string())?;
+            validate_tunnel_host(&host)?;
+            host
+        }
+        other => return Err(format!("unsupported SOCKS5 ATYP: {other}")),
+    };
+    let mut port_buf = [0u8; 2];
+    stream
+        .read_exact(&mut port_buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((host, u16::from_be_bytes(port_buf)))
+}
+
+async fn socks5_server_reply(stream: &mut tokio::net::TcpStream, success: bool) {
+    use tokio::io::AsyncWriteExt;
+    let rep = if success { 0x00 } else { 0x05 };
+    let _ = stream
+        .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await;
+}
+
+async fn run_dynamic_socks5_listener(
+    bind_host: &str,
+    local_port: u16,
+    handle: Arc<client::Handle<SshClientHandler>>,
+    event_tx: std::sync::mpsc::Sender<TransportEvent>,
+    wake_cb: WakeCallback,
+) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind((bind_host, local_port))
+        .await
+        .map_err(|e| format!("bind {bind_host}:{local_port}: {e}"))?;
+    emit(
+        &event_tx,
+        TransportEvent::Output(
+            format!(
+                "\x1b[32m[dynamic forward] SOCKS5 listening {bind_host}:{local_port}\x1b[0m\r\n"
+            )
+            .into_bytes(),
+        ),
+        &wake_cb,
+    );
+    loop {
+        let (mut local, peer_addr) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                emit(
+                    &event_tx,
+                    TransportEvent::Notice(format!("dynamic forward accept error: {e}")),
+                    &wake_cb,
+                );
+                continue;
+            }
+        };
+        let handle_clone = handle.clone();
+        tokio::spawn(async move {
+            let Ok((host, port)) = socks5_server_read_request(&mut local).await else {
+                socks5_server_reply(&mut local, false).await;
+                return;
+            };
+            match handle_clone
+                .channel_open_direct_tcpip(&host, port as u32, &peer_addr.to_string(), 0u32)
+                .await
+            {
+                Ok(channel) => {
+                    socks5_server_reply(&mut local, true).await;
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
+                }
+                Err(_) => socks5_server_reply(&mut local, false).await,
+            }
+        });
+    }
+}
+
 struct ShellChannelTask {
     handle: Arc<client::Handle<SshClientHandler>>,
     cols: u32,
@@ -1830,6 +2448,7 @@ struct ShellChannelTask {
     wake_cb: WakeCallback,
     jump_keepalive: Arc<Vec<client::Handle<SshClientHandler>>>,
     startup_command: Option<String>,
+    agent_forwarding: bool,
 }
 
 struct ShellZmState {
@@ -1852,6 +2471,7 @@ async fn run_shell_channel(task: ShellChannelTask) {
         wake_cb,
         jump_keepalive: _jump_keepalive,
         startup_command,
+        agent_forwarding,
     } = task;
     let mut cmd_rx = cmd_rx;
     let event_tx = &event_tx;
@@ -1887,6 +2507,13 @@ async fn run_shell_channel(task: ShellChannelTask) {
             wake_cb,
         );
         return;
+    }
+    if agent_forwarding && let Err(e) = channel.agent_forward(true).await {
+        emit(
+            event_tx,
+            TransportEvent::Notice(format!("agent forwarding request failed: {e}")),
+            wake_cb,
+        );
     }
 
     emit(event_tx, TransportEvent::Connected, wake_cb);
@@ -2316,7 +2943,12 @@ async fn run_sftp_subsystem(
                     }
                 });
             }
-            SftpCommand::Upload { id, local, remote } => {
+            SftpCommand::Upload {
+                id,
+                local,
+                remote,
+                overwrite,
+            } => {
                 let sftp = sftp.clone();
                 let tx = event_tx.clone();
                 let wake = wake_cb.clone();
@@ -2327,7 +2959,8 @@ async fn run_sftp_subsystem(
                 }
                 tokio::spawn(async move {
                     let outcome =
-                        upload_file(&sftp, &local, &remote, cancel_rx, id, &tx, &wake).await;
+                        upload_file(&sftp, &local, &remote, overwrite, cancel_rx, id, &tx, &wake)
+                            .await;
                     if let Ok(mut map) = cancels.lock() {
                         map.remove(&id);
                     }
@@ -2450,9 +3083,11 @@ async fn run_sftp_subsystem(
                 let wake = wake_cb.clone();
                 tokio::spawn(async move {
                     let result = if is_dir {
-                        sftp.remove_dir(path.clone()).await
+                        remove_remote_recursive(&sftp, &path).await
                     } else {
-                        sftp.remove_file(path.clone()).await
+                        sftp.remove_file(path.clone())
+                            .await
+                            .map_err(|e| e.to_string())
                     };
                     match result {
                         Ok(()) => emit_sftp(
@@ -2466,6 +3101,35 @@ async fn run_sftp_subsystem(
                             &tx,
                             SftpEvent::Failed {
                                 context: "remove".into(),
+                                id: None,
+                                error: format!("{path}: {e}"),
+                            },
+                            &wake,
+                        ),
+                    }
+                });
+            }
+            SftpCommand::Chmod { path, mode } => {
+                let sftp = sftp.clone();
+                let tx = event_tx.clone();
+                let wake = wake_cb.clone();
+                tokio::spawn(async move {
+                    let attrs = russh_sftp::protocol::FileAttributes {
+                        permissions: Some(mode),
+                        ..Default::default()
+                    };
+                    match sftp.set_metadata(path.clone(), attrs).await {
+                        Ok(()) => emit_sftp(
+                            &tx,
+                            SftpEvent::OperationOk {
+                                context: "chmod".into(),
+                            },
+                            &wake,
+                        ),
+                        Err(e) => emit_sftp(
+                            &tx,
+                            SftpEvent::Failed {
+                                context: "chmod".into(),
                                 id: None,
                                 error: format!("{path}: {e}"),
                             },
@@ -2612,15 +3276,76 @@ async fn finalize_remote_upload(
     }
 }
 
+async fn remove_remote_recursive(sftp: &SftpSession, path: &str) -> Result<(), String> {
+    let rd = sftp
+        .read_dir(path.to_string())
+        .await
+        .map_err(|e| format!("read_dir {path}: {e}"))?;
+    let mut children = Vec::new();
+    for entry in rd {
+        let name = entry.file_name().to_string();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let is_dir = entry.file_type().is_dir() || entry.metadata().is_dir();
+        let child = if path.ends_with('/') {
+            format!("{path}{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        children.push((child, is_dir));
+    }
+    for (child, is_dir) in children {
+        if is_dir {
+            Box::pin(remove_remote_recursive(sftp, &child)).await?;
+        } else {
+            sftp.remove_file(child.clone())
+                .await
+                .map_err(|e| format!("remove {child}: {e}"))?;
+        }
+    }
+    sftp.remove_dir(path.to_string())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Creates missing parent directories of a remote file path (best effort).
+async fn ensure_remote_parents(sftp: &SftpSession, remote: &str) {
+    let Some(parent) = remote.rsplit_once('/').map(|(dir, _)| dir) else {
+        return;
+    };
+    if parent.is_empty() || parent == "/" {
+        return;
+    }
+    let mut prefix = String::new();
+    for seg in parent.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        prefix.push('/');
+        prefix.push_str(seg);
+        let _ = sftp.create_dir(prefix.clone()).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_file(
     sftp: &SftpSession,
     local: &std::path::Path,
     remote: &str,
+    overwrite: bool,
     mut cancel_rx: watch::Receiver<bool>,
     id: u64,
     tx: &std::sync::mpsc::Sender<SftpEvent>,
     wake: &WakeCallback,
 ) -> XferEnd {
+    if !overwrite && sftp.try_exists(remote.to_string()).await.unwrap_or(false) {
+        return XferEnd::Failed(format!(
+            "remote file already exists: {remote} (overwrite not confirmed)"
+        ));
+    }
+    ensure_remote_parents(sftp, remote).await;
     let mut local_file = match tokio::fs::File::open(local).await {
         Ok(f) => f,
         Err(e) => return XferEnd::Failed(format!("open {}: {e}", local.display())),
@@ -3055,5 +3780,86 @@ mod tests {
         assert!(matches!(task.await.unwrap(), XferEnd::Done));
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"newdata");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn forward_spec_parser_supports_local_remote_and_dynamic() {
+        let legacy = parse_forward_spec("8080:localhost:80").unwrap();
+        assert_eq!(legacy.kind, ForwardKind::Local);
+        assert_eq!(
+            (legacy.bind_host.as_str(), legacy.listen_port),
+            ("127.0.0.1", 8080)
+        );
+        assert_eq!(
+            (legacy.target_host.as_str(), legacy.target_port),
+            ("localhost", 80)
+        );
+
+        let local = parse_forward_spec("L:0.0.0.0:9000:10.0.0.5:443").unwrap();
+        assert_eq!(local.kind, ForwardKind::Local);
+        assert_eq!(local.bind_host, "0.0.0.0");
+        assert_eq!(
+            (local.target_host.as_str(), local.target_port),
+            ("10.0.0.5", 443)
+        );
+
+        let remote = parse_forward_spec("R:2200:127.0.0.1:22").unwrap();
+        assert_eq!(remote.kind, ForwardKind::Remote);
+        assert_eq!(remote.listen_port, 2200);
+        assert_eq!(remote.target_port, 22);
+        let remote_bind = parse_forward_spec("R:0.0.0.0:2200:192.168.1.2:3389").unwrap();
+        assert_eq!(remote_bind.bind_host, "0.0.0.0");
+        assert_eq!(remote_bind.target_host, "192.168.1.2");
+
+        let dynamic = parse_forward_spec("D:1080").unwrap();
+        assert_eq!(dynamic.kind, ForwardKind::Dynamic);
+        assert_eq!(dynamic.listen_port, 1080);
+        assert!(parse_forward_spec("8080:host").is_err());
+        assert!(parse_forward_spec("R:0:localhost:22").is_err());
+    }
+
+    #[test]
+    fn proxy_url_supports_credentials_and_http_auth_header() {
+        let cfg = parse_proxy_url("socks5://alice:p%40ss@127.0.0.1:1080").unwrap();
+        assert_eq!(cfg.scheme, "socks5");
+        assert_eq!(cfg.host_port, "127.0.0.1:1080");
+        assert_eq!(cfg.username.as_deref(), Some("alice"));
+        assert_eq!(cfg.password.as_deref(), Some("p@ss"));
+
+        let http = parse_proxy_url("http://bob:pw@proxy.example:8080").unwrap();
+        assert_eq!(http.scheme, "http");
+        assert_eq!(http.username.as_deref(), Some("bob"));
+        assert!(parse_proxy_url("ftp://host:21").is_err());
+        assert!(parse_proxy_url("http://host 8080").is_err());
+
+        assert_eq!(socks5_greeting(false), vec![0x05, 0x01, 0x00]);
+        assert_eq!(socks5_greeting(true), vec![0x05, 0x02, 0x00, 0x02]);
+        let auth = socks5_auth_request("u", "pw").unwrap();
+        assert_eq!(auth, vec![0x01, 1, b'u', 2, b'p', b'w']);
+
+        let head = http_connect_request("example.com:443", Some("user"), Some("pass"));
+        assert!(head.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+        assert!(head.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        let no_auth = http_connect_request("[::1]:22", None, None);
+        assert!(!no_auth.contains("Proxy-Authorization"));
+    }
+
+    #[test]
+    fn socks5_server_request_parser_handles_ipv4_domain_and_ipv6() {
+        let (v4, p, used) =
+            parse_socks5_connect_request(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+        assert_eq!((v4.as_str(), p, used), ("127.0.0.1", 80, 10));
+        let mut req = vec![5, 1, 0, 3, 11];
+        req.extend_from_slice(b"example.com");
+        req.extend_from_slice(&443u16.to_be_bytes());
+        let (h, port, used) = parse_socks5_connect_request(&req).unwrap();
+        assert_eq!((h.as_str(), port, used), ("example.com", 443, req.len()));
+        let mut v6 = vec![5, 1, 0, 4];
+        v6.extend_from_slice(&[0u8; 15]);
+        v6.push(1);
+        v6.extend_from_slice(&22u16.to_be_bytes());
+        let (h6, p6, _) = parse_socks5_connect_request(&v6).unwrap();
+        assert_eq!((h6.as_str(), p6), ("::1", 22));
+        assert!(parse_socks5_connect_request(&[5, 2, 0, 1]).is_err());
     }
 }

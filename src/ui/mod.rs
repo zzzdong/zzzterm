@@ -6,6 +6,7 @@
 
 pub mod confirm;
 pub mod keys;
+pub mod known_hosts;
 pub mod new_conn;
 pub mod prompt;
 pub mod settings;
@@ -439,6 +440,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     new_conn::mount(s, p, pal, &mut layer);
     settings::mount(s, p, pal, &mut layer);
+    known_hosts::mount(s, p, pal, &mut layer);
     prompt::mount(s, p, pal, &mut layer);
     confirm::mount(s, p, pal, &mut layer);
 
@@ -465,6 +467,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .mount(p, &mut layer);
     }
     ToastOverlay::new(&s.toasts, |s: &mut AppState| &mut s.toasts).mount(p, cx, &mut layer);
+    if s.now < s.bell_flash_until {
+        layer.push(
+            rune::el()
+                .key("visual-bell")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .w_full()
+                .h_full()
+                .fill(pal.text.alpha(0.08))
+                .a11y_hidden(),
+        );
+    }
 
     // Terminal search overlay (Ctrl+F / Esc to close).
     if s.search_open

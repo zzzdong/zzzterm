@@ -75,6 +75,8 @@ pub struct TransferState {
     pub is_upload: bool,
     pub local: std::path::PathBuf,
     pub remote: String,
+    /// Whether overwriting an existing remote file was explicitly confirmed/configured.
+    pub overwrite: bool,
     pub progress: f32,
     pub speed: String,
     pub eta: String,

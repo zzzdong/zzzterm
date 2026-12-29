@@ -394,6 +394,15 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let persist_secrets = parts.get(23).is_none_or(|v| parse_bool(v));
+    let jump_auth = auth_from_idx(
+        parts
+            .get(24)
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0),
+    );
+    let jump_key_path = parts.get(25).map(|v| unescape_field(v)).unwrap_or_default();
+    let jump_key_passphrase = parts.get(26).map(|v| unescape_field(v)).unwrap_or_default();
+    let strict_host_key = parts.get(27).is_some_and(|v| parse_bool(v));
     let jump = if jump_host.is_empty() {
         None
     } else {
@@ -402,6 +411,9 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
             port: jump_port,
             username: jump_username,
             password: jump_password,
+            auth: jump_auth,
+            key_path: jump_key_path,
+            key_passphrase: jump_key_passphrase,
         })
     };
     Some(HostEntry {
@@ -424,6 +436,7 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
         folder_id,
         keepalive,
         accept_unknown_host,
+        strict_host_key,
         startup_command,
         last_used,
         persist_secrets,
@@ -446,16 +459,30 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
         ));
     }
     for h in &data.hosts {
-        let (jump_host, jump_port, jump_user, jump_pw) = match &h.jump {
+        let (
+            jump_host,
+            jump_port,
+            jump_user,
+            jump_pw,
+            jump_auth,
+            jump_key_path,
+            jump_key_passphrase,
+        ) = match &h.jump {
             Some(j) => (
                 escape_field(&j.host),
                 j.port.to_string(),
                 escape_field(&j.username),
                 escape_field(&j.password),
+                auth_to_idx(j.auth).to_string(),
+                escape_field(&j.key_path),
+                escape_field(&j.key_passphrase),
             ),
             None => (
                 String::new(),
                 "22".to_string(),
+                String::new(),
+                String::new(),
+                "0".to_string(),
                 String::new(),
                 String::new(),
             ),
@@ -492,6 +519,10 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
             escape_field(&h.startup_command),
             h.last_used.to_string(),
             u8::from(h.persist_secrets).to_string(),
+            jump_auth,
+            jump_key_path,
+            jump_key_passphrase,
+            u8::from(h.strict_host_key).to_string(),
         ];
         out.push_str(&fields.join("\t"));
         out.push('\n');
@@ -772,12 +803,16 @@ mod tests {
                 port: 2022,
                 username: "jump".into(),
                 password: "jpw".into(),
+                auth: crate::model::AuthMethod::PrivateKey,
+                key_path: "/keys/jump".into(),
+                key_passphrase: "jpass".into(),
             }),
             proxy: Some("socks5://127.0.0.1:1080".into()),
             port_forwards: vec!["8080:localhost:80".into(), "5432:db:5432".into()],
             folder_id: Some(1000),
             keepalive: false,
             accept_unknown_host: false,
+            strict_host_key: true,
             startup_command: "tmux attach || tmux".into(),
             last_used: 1_700_000_000,
             persist_secrets: false,
@@ -813,6 +848,10 @@ mod tests {
         assert_eq!(h.open_tab, None);
         assert_eq!(h.folder_id, Some(1000));
         assert_eq!(h.jump.as_ref().unwrap().port, 2022);
+        assert_eq!(h.jump.as_ref().unwrap().auth, AuthMethod::PrivateKey);
+        assert_eq!(h.jump.as_ref().unwrap().key_path, "/keys/jump");
+        assert_eq!(h.jump.as_ref().unwrap().key_passphrase, "jpass");
+        assert!(h.strict_host_key);
         assert_eq!(h.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
         assert_eq!(h.port_forwards, vec!["8080:localhost:80", "5432:db:5432"]);
         assert!(!h.keepalive);
@@ -910,6 +949,9 @@ mod tests {
                 port: 22,
                 username: "jump".into(),
                 password: "jump-secret".into(),
+                auth: crate::model::AuthMethod::Password,
+                key_path: String::new(),
+                key_passphrase: String::new(),
             }),
             ..HostEntry::default()
         };

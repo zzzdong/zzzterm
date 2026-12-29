@@ -57,6 +57,10 @@ pub struct JumpHostConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
+    /// Authentication method used on the bastion itself (password/key/agent).
+    pub auth: AuthMethod,
+    pub key_path: String,
+    pub key_passphrase: String,
 }
 
 impl JumpHostConfig {
@@ -68,11 +72,19 @@ impl JumpHostConfig {
         proxy: Option<&str>,
         keepalive_secs: Option<u64>,
     ) -> SshTarget {
+        let auth = match self.auth {
+            AuthMethod::Password => SshAuth::Password(self.password.clone()),
+            AuthMethod::PrivateKey => SshAuth::KeyFile {
+                path: crate::store::expand_tilde(&self.key_path).into(),
+                passphrase: (!self.key_passphrase.is_empty()).then(|| self.key_passphrase.clone()),
+            },
+            AuthMethod::Agent => SshAuth::Agent,
+        };
         SshTarget {
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
-            auth: SshAuth::Password(self.password.clone()),
+            auth,
             cols: 100,
             rows: 30,
             keepalive_secs,
@@ -82,6 +94,7 @@ impl JumpHostConfig {
             proxy: proxy.map(str::to_string),
             port_forwards: Vec::new(),
             startup_command: None,
+            agent_forwarding: false,
             known_hosts_path: None,
             host_key_result: Arc::new(Mutex::new(None)),
         }
@@ -138,6 +151,9 @@ pub fn parse_jump_spec(spec: &str, default_user: &str, password: &str) -> Option
         port,
         username: user.to_string(),
         password: password.to_string(),
+        auth: AuthMethod::Password,
+        key_path: String::new(),
+        key_passphrase: String::new(),
     })
 }
 
@@ -173,8 +189,11 @@ pub struct HostEntry {
     pub folder_id: Option<HostId>,
     /// Send SSH keepalives every 30s while connected.
     pub keepalive: bool,
-    /// Accept and remember unknown host keys (false = strict known_hosts).
+    /// Accept and remember unknown host keys without asking (false = ask/reject according to
+    /// `strict_host_key`).
     pub accept_unknown_host: bool,
+    /// Reject unknown host keys outright instead of asking for confirmation.
+    pub strict_host_key: bool,
     /// Optional command automatically run after the remote shell starts.
     pub startup_command: String,
     /// Unix timestamp (seconds) of the last successful connection attempt; 0 = never.
@@ -206,7 +225,8 @@ impl Default for HostEntry {
             port_forwards: Vec::new(),
             folder_id: None,
             keepalive: true,
-            accept_unknown_host: true,
+            accept_unknown_host: false,
+            strict_host_key: false,
             startup_command: String::new(),
             last_used: 0,
             persist_secrets: true,
@@ -224,10 +244,12 @@ impl HostEntry {
             },
             AuthMethod::Agent => SshAuth::Agent,
         };
-        let host_key_policy = if self.accept_unknown_host {
+        let host_key_policy = if self.strict_host_key {
+            HostKeyPolicy::Strict
+        } else if self.accept_unknown_host {
             HostKeyPolicy::Accept
         } else {
-            HostKeyPolicy::Strict
+            HostKeyPolicy::Ask
         };
         let keepalive_secs = self.keepalive.then_some(30);
         // A startup command is written as a single line to the remote PTY; embedded
@@ -256,6 +278,7 @@ impl HostEntry {
             proxy: self.proxy.clone(),
             port_forwards: self.port_forwards.clone(),
             startup_command,
+            agent_forwarding: false,
             known_hosts_path: None,
             host_key_result: Arc::new(Mutex::new(None::<HostKeyCheckResult>)),
         }
@@ -300,9 +323,13 @@ mod tests {
                 port: 2222,
                 username: "ops".into(),
                 password: "pw".into(),
+                auth: AuthMethod::Password,
+                key_path: String::new(),
+                key_passphrase: String::new(),
             }),
             proxy: Some("socks5://127.0.0.1:1080".into()),
             accept_unknown_host: false,
+            strict_host_key: true,
             keepalive: false,
             startup_command: "echo a\r\necho b".into(),
             ..HostEntry::default()
@@ -314,6 +341,46 @@ mod tests {
         assert_eq!(jump.host_key_policy, HostKeyPolicy::Strict);
         assert_eq!(jump.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
         assert_eq!(jump.keepalive_secs, None);
+    }
+
+    #[test]
+    fn jump_host_can_use_independent_key_or_agent_auth() {
+        let host = HostEntry {
+            jump: Some(JumpHostConfig {
+                host: "bastion.example".into(),
+                port: 22,
+                username: "ops".into(),
+                password: "ignored".into(),
+                auth: AuthMethod::PrivateKey,
+                key_path: "~/.ssh/bastion_key".into(),
+                key_passphrase: "pass".into(),
+            }),
+            ..HostEntry::default()
+        };
+        let target = host.to_target(80, 24);
+        match target.jump.unwrap().auth {
+            SshAuth::KeyFile { path, passphrase } => {
+                assert!(path.ends_with(".ssh/bastion_key"));
+                assert_eq!(passphrase.as_deref(), Some("pass"));
+            }
+            other => panic!("expected key auth, got {other:?}"),
+        }
+        let mut jump = HostEntry::default().to_target(80, 24).jump;
+        assert!(jump.is_none());
+        let agent_host = HostEntry {
+            jump: Some(JumpHostConfig {
+                host: "bastion.example".into(),
+                port: 22,
+                username: "ops".into(),
+                password: String::new(),
+                auth: AuthMethod::Agent,
+                key_path: String::new(),
+                key_passphrase: String::new(),
+            }),
+            ..HostEntry::default()
+        };
+        jump = agent_host.to_target(80, 24).jump;
+        assert!(matches!(jump.unwrap().auth, SshAuth::Agent));
     }
 
     #[test]

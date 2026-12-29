@@ -243,6 +243,7 @@ fn fixture_host(
         jump: None,
         keepalive: true,
         accept_unknown_host: true,
+        strict_host_key: false,
         startup_command: String::new(),
         last_used: 0,
         proxy: None,

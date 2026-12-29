@@ -9,7 +9,7 @@ use rune::TextEdit;
 use crate::known_hosts::{HostKeyCheckResult, HostKeyPolicy};
 use crate::transport::{SshAuth, SshTarget};
 
-use super::hosts::{AuthMethod, HostEntry, HostId, HostStatus, parse_jump_spec};
+use super::hosts::{AuthMethod, HostEntry, HostId, HostStatus, JumpHostConfig, parse_jump_spec};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormErrors {
@@ -43,9 +43,12 @@ pub struct NewConnectionForm {
     pub proxy: TextEdit,
     pub jump_spec: TextEdit,
     pub jump_password: TextEdit,
+    pub jump_key_path: TextEdit,
+    pub jump_key_passphrase: TextEdit,
     pub port_forward: TextEdit,
     pub keepalive: bool,
     pub accept_unknown_host: bool,
+    pub strict_host_key: bool,
     pub startup_command: TextEdit,
     /// `Some(id)` when editing an existing saved host; `None` when creating a new one.
     pub editing: Option<HostId>,
@@ -65,16 +68,19 @@ impl NewConnectionForm {
             username: TextEdit::new(""),
             auth: AuthMethod::Password,
             password: TextEdit::new(""),
-            save_to_keychain: false,
+            save_to_keychain: true,
             key_path: TextEdit::new(""),
             key_passphrase: TextEdit::new(""),
             advanced_open: false,
             proxy: TextEdit::new(""),
             jump_spec: TextEdit::new(""),
             jump_password: TextEdit::new(""),
+            jump_key_path: TextEdit::new(""),
+            jump_key_passphrase: TextEdit::new(""),
             port_forward: TextEdit::new(""),
             keepalive: true,
-            accept_unknown_host: true,
+            accept_unknown_host: false,
+            strict_host_key: false,
             startup_command: TextEdit::new(""),
             editing: None,
             test_status: TestStatus::Idle,
@@ -109,18 +115,34 @@ impl NewConnectionForm {
             username: TextEdit::new(h.username.clone()),
             auth: h.auth,
             password: TextEdit::new(h.password.clone()),
-            save_to_keychain: h.persist_secrets
-                && (!h.password.is_empty()
-                    || !h.key_passphrase.is_empty()
-                    || h.jump.as_ref().is_some_and(|j| !j.password.is_empty())),
+            save_to_keychain: h.persist_secrets,
             key_path: TextEdit::new(h.key_path.clone()),
             key_passphrase: TextEdit::new(h.key_passphrase.clone()),
             jump_spec: TextEdit::new(jump_spec),
             jump_password: TextEdit::new(jump_password),
+            jump_key_path: TextEdit::new(
+                h.jump
+                    .as_ref()
+                    .map(|j| match j.auth {
+                        AuthMethod::PrivateKey => j.key_path.clone(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default(),
+            ),
+            jump_key_passphrase: TextEdit::new(
+                h.jump
+                    .as_ref()
+                    .map(|j| match j.auth {
+                        AuthMethod::PrivateKey => j.key_passphrase.clone(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default(),
+            ),
             proxy: TextEdit::new(h.proxy.clone().unwrap_or_default()),
             port_forward: TextEdit::new(h.port_forwards.join("; ")),
             keepalive: h.keepalive,
             accept_unknown_host: h.accept_unknown_host,
+            strict_host_key: h.strict_host_key,
             startup_command: TextEdit::new(h.startup_command.clone()),
             editing: Some(h.id),
             ..Self::new()
@@ -141,16 +163,19 @@ impl NewConnectionForm {
             self.proxy.text.as_str(),
             self.jump_spec.text.as_str(),
             self.jump_password.text.as_str(),
+            self.jump_key_path.text.as_str(),
+            self.jump_key_passphrase.text.as_str(),
             self.port_forward.text.as_str(),
             self.startup_command.text.as_str(),
         ]
         .join("\u{1f}")
             + &format!(
-                "|{:?}|{}|{}|{}|{}",
+                "|{:?}|{}|{}|{}|{}|{}",
                 self.auth,
                 self.save_to_keychain,
                 self.keepalive,
                 self.accept_unknown_host,
+                self.strict_host_key,
                 self.advanced_open
             )
     }
@@ -241,10 +266,12 @@ impl NewConnectionForm {
             }
             AuthMethod::Agent => SshAuth::Agent,
         };
-        let host_key_policy = if self.accept_unknown_host {
+        let host_key_policy = if self.strict_host_key {
+            HostKeyPolicy::Strict
+        } else if self.accept_unknown_host {
             HostKeyPolicy::Accept
         } else {
-            HostKeyPolicy::Strict
+            HostKeyPolicy::Ask
         };
         let keepalive_secs = self.keepalive.then_some(30);
         let proxy = if self.proxy.text.trim().is_empty() {
@@ -255,11 +282,12 @@ impl NewConnectionForm {
         let jump = if self.jump_spec.text.trim().is_empty() {
             None
         } else {
-            let j = parse_jump_spec(
+            let mut j = parse_jump_spec(
                 &self.jump_spec.text,
                 username,
                 self.jump_password.text.as_str(),
             )?;
+            self.apply_jump_auth(&mut j);
             Some(Box::new(j.to_target(
                 host_key_policy,
                 proxy.as_deref(),
@@ -297,9 +325,20 @@ impl NewConnectionForm {
             },
             startup_command: (!startup_command.trim().is_empty())
                 .then(|| startup_command.trim().to_string()),
+            agent_forwarding: false,
             known_hosts_path: None,
             host_key_result: Arc::new(Mutex::new(None::<HostKeyCheckResult>)),
         })
+    }
+
+    /// Applies optional jump-host private-key credentials entered in the advanced panel.
+    fn apply_jump_auth(&self, jump: &mut JumpHostConfig) {
+        if self.jump_key_path.text.trim().is_empty() {
+            return;
+        }
+        jump.auth = AuthMethod::PrivateKey;
+        jump.key_path = self.jump_key_path.text.trim().to_string();
+        jump.key_passphrase = self.jump_key_passphrase.text.clone();
     }
 
     pub fn to_host_entry(&self, id: HostId) -> Option<HostEntry> {
@@ -318,11 +357,14 @@ impl NewConnectionForm {
                 n.to_string()
             }
         };
-        let jump = parse_jump_spec(
+        let mut jump = parse_jump_spec(
             &self.jump_spec.text,
             self.username.text.trim(),
             self.jump_password.text.as_str(),
         );
+        if let Some(j) = jump.as_mut() {
+            self.apply_jump_auth(j);
+        }
         Some(HostEntry {
             id,
             name,
@@ -357,6 +399,7 @@ impl NewConnectionForm {
             },
             keepalive: self.keepalive,
             accept_unknown_host: self.accept_unknown_host,
+            strict_host_key: self.strict_host_key,
             startup_command: self.startup_command.text.trim().to_string(),
             last_used: 0,
             persist_secrets: self.save_to_keychain,

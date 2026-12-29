@@ -44,6 +44,7 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            agent_forwarding: false,
             known_hosts_path: None,
             host_key_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
@@ -167,6 +168,7 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             port_forwards: Vec::new(),
             keepalive: true,
             accept_unknown_host: true,
+            strict_host_key: false,
             startup_command: String::new(),
             last_used: 0,
             persist_secrets: true,

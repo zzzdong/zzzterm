@@ -24,6 +24,23 @@ pub enum HostKeyCheckResult {
     },
     /// Key was unknown and strict_host_key rejected it.
     RejectedUnknown { fingerprint: String },
+    /// Key is unknown under the Ask policy: the UI must confirm and record it before retrying.
+    PendingConfirmation {
+        fingerprint: String,
+        host: String,
+        port: u16,
+        algorithm: String,
+        base64_key: String,
+    },
+}
+
+/// One entry in the known_hosts file, for the management UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    pub pattern: String,
+    pub key_type: String,
+    pub base64_key: String,
+    pub fingerprint: String,
 }
 
 /// Host key checking policy.
@@ -88,7 +105,19 @@ impl KnownHosts {
                 // No key recorded for this host (unknown).
                 match self.policy {
                     HostKeyPolicy::Strict => HostKeyCheckResult::RejectedUnknown { fingerprint },
-                    HostKeyPolicy::Accept | HostKeyPolicy::Ask => {
+                    HostKeyPolicy::Ask => {
+                        let (algorithm, base64_key) = server_key_parts(key)
+                            .map(|(a, b, _)| (a, b))
+                            .unwrap_or_default();
+                        HostKeyCheckResult::PendingConfirmation {
+                            fingerprint,
+                            host: host.to_string(),
+                            port,
+                            algorithm,
+                            base64_key,
+                        }
+                    }
+                    HostKeyPolicy::Accept => {
                         // Never report a key as learned if it could not be persisted.
                         if learn(host, port, &self.path, key).is_err() {
                             return HostKeyCheckResult::RejectedUnknown { fingerprint };
@@ -114,12 +143,90 @@ impl KnownHosts {
     }
 
     /// Lists all known hosts (for UI inspection / management).
-    pub fn list(&self) -> Vec<(String, String, String)> {
-        // russh's known_hosts API is host-centric; we can't easily enumerate all hosts.
-        // Return empty for now; the file can be inspected directly.
-        let _ = &self.path;
-        Vec::new()
+    pub fn list(&self) -> Vec<KnownHostEntry> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts = if parts.first().is_some_and(|p| p.starts_with('@')) {
+                &parts[1..]
+            } else {
+                &parts[..]
+            };
+            if parts.len() < 3 {
+                continue;
+            }
+            let pattern = parts[0].to_string();
+            let key_type = parts[1].to_string();
+            let base64_key = parts[2].to_string();
+            let fingerprint = base64_decode(&base64_key)
+                .map(|raw| key_fingerprint(&raw))
+                .unwrap_or_default();
+            out.push(KnownHostEntry {
+                pattern,
+                key_type,
+                base64_key,
+                fingerprint,
+            });
+        }
+        out
     }
+
+    /// Removes one known_hosts entry (exact pattern + key type + base64 key).
+    pub fn remove(&self, pattern: &str, key_type: &str, base64_key: &str) -> Result<bool, String> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Ok(false);
+        };
+        let mut kept = String::new();
+        let mut removed = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let p = if parts.first().is_some_and(|p| p.starts_with('@')) {
+                &parts[1..]
+            } else {
+                &parts[..]
+            };
+            if p.len() >= 3 && p[0] == pattern && p[1] == key_type && p[2] == base64_key {
+                removed = true;
+                continue;
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        if removed {
+            crate::store::write_private_file(&self.path, kept.as_bytes(), false)
+                .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Records an unknown host key after explicit user confirmation (Ask policy).
+pub fn record_confirmed_key(
+    path: &std::path::Path,
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    base64_key: &str,
+) -> Result<(), String> {
+    if algorithm.is_empty() || base64_key.is_empty() {
+        return Err("missing host key material".to_string());
+    }
+    let pattern = host_pattern(host, port);
+    let line = format!("{pattern} {algorithm} {base64_key}\n");
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == line.trim()) {
+        return Ok(());
+    }
+    crate::store::write_private_file(path, line.as_bytes(), true)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 impl Default for KnownHosts {
@@ -482,6 +589,70 @@ X8qNe1ELozt/ZMjFDCb+AAAACE1vQE1vLVBDAQIDBAU=\n\
         assert_eq!(host_pattern("[::1]", 22), "::1");
         assert_eq!(strip_brackets("[::1]"), "::1");
         assert_eq!(strip_brackets("::1"), "::1");
+    }
+
+    #[test]
+    fn ask_policy_returns_pending_confirmation_then_record_and_list_remove() {
+        use russh::keys::{PrivateKey, PublicKey, PublicKeyOrCertificate};
+
+        const KEY1: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/gAAAJBmUfhGZlH4\n\
+RgAAAAtzc2gtZWQyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/g\n\
+AAAEAl/d4m5TzFyxih+WRevaqj2UG4v2a2XVNrgd8yy3sbZgB5dTx2/xZDO9xt3dVx4HRz\n\
+X8qNe1ELozt/ZMjFDCb+AAAACE1vQE1vLVBDAQIDBAU=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+        let dir = std::env::temp_dir().join(format!("zzzterm-kh-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("known_hosts");
+        let pk = PrivateKey::from_openssh(KEY1).unwrap().public_key().clone();
+        let pk = PublicKey::new(pk.key_data().clone(), "");
+        let openssh = pk.to_string();
+        let parts: Vec<&str> = openssh.split_whitespace().collect();
+        let (alg, b64) = (parts[0].to_string(), parts[1].to_string());
+        let key = PublicKeyOrCertificate::from(pk);
+
+        let ask = KnownHosts::new(path.clone(), HostKeyPolicy::Ask);
+        let result = ask.check("ask.example", 2222, &key);
+        let HostKeyCheckResult::PendingConfirmation {
+            fingerprint,
+            host,
+            port,
+            algorithm,
+            base64_key,
+        } = result
+        else {
+            panic!("expected PendingConfirmation, got other result");
+        };
+        assert_eq!(host, "ask.example");
+        assert_eq!(port, 2222);
+        assert_eq!(algorithm, alg);
+        assert_eq!(base64_key, b64);
+        assert!(!fingerprint.is_empty());
+        assert!(
+            !path.exists(),
+            "Ask policy must not record the key before confirmation"
+        );
+
+        record_confirmed_key(&path, &host, port, &algorithm, &base64_key).unwrap();
+        assert!(matches!(
+            ask.check("ask.example", 2222, &key),
+            HostKeyCheckResult::Accepted { .. }
+        ));
+        let entries = ask.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].pattern, "[ask.example]:2222");
+        assert_eq!(entries[0].key_type, "ssh-ed25519");
+        assert!(
+            ask.remove(
+                &entries[0].pattern,
+                &entries[0].key_type,
+                &entries[0].base64_key
+            )
+            .unwrap()
+        );
+        assert!(ask.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1253,6 +1253,7 @@ fn handle_terminal_drag(s: &mut AppState, d: &rune::Drag, tx: &mut Tx, tab_id: T
                     rune::PointerButton::Secondary => 2,
                     _ => 0,
                 };
+                s.mouse_pressed = Some((tab_id, right, button));
                 s.send_pane_mouse_report(tab_id, right, button, col, row, false);
                 tx.instant();
                 return;
@@ -1303,7 +1304,11 @@ fn handle_terminal_drag(s: &mut AppState, d: &rune::Drag, tx: &mut Tx, tab_id: T
             if mouse.enabled && !press_shift {
                 let col = raw_col.min(cols.saturating_sub(1));
                 let row = raw_row.min(rows.saturating_sub(1));
-                s.send_pane_mouse_report(tab_id, right, 0, col, row, true);
+                let button = match s.mouse_pressed.take() {
+                    Some((t, r, b)) if t == tab_id && r == right => b,
+                    _ => 0,
+                };
+                s.send_pane_mouse_report(tab_id, right, button, col, row, true);
                 tx.instant();
                 return;
             }
@@ -2120,6 +2125,8 @@ fn sftp_file_row(
             let menu = PopupMenu::new()
                 .item(PopupItem::new("sftp-file-download", "下载"))
                 .item(PopupItem::new("sftp-file-rename", "重命名"))
+                .item(PopupItem::new("sftp-file-move", "移动到…"))
+                .item(PopupItem::new("sftp-file-chmod", "修改权限…"))
                 .separator()
                 .item(PopupItem::new("sftp-file-delete", "删除").destructive(true));
             tx.popup_menu(
@@ -2130,6 +2137,8 @@ fn sftp_file_row(
                     match picked {
                         Some("sftp-file-download") => s.sftp_download_selected(),
                         Some("sftp-file-rename") => s.sftp_request_rename(),
+                        Some("sftp-file-move") => s.sftp_request_move(),
+                        Some("sftp-file-chmod") => s.sftp_request_chmod(),
                         Some("sftp-file-delete") => s.sftp_delete_selected(),
                         _ => {}
                     }

@@ -176,7 +176,7 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                 ))
                 .child(
                     Checkbox::new(f.save_to_keychain)
-                        .label("保存密码到工作区（明文）")
+                        .label("保存密码到本机凭据库（加密）")
                         .on_toggle(|s: &mut AppState| {
                             if let Some(f) = &mut s.new_conn {
                                 f.save_to_keychain = !f.save_to_keychain;
@@ -309,18 +309,35 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
         .secure()
         .build(p.k)
         .key("field-jump-password");
+        let jump_key = text_input(
+            &f.jump_key_path,
+            "跳板机私钥路径（可选）",
+            "~/.ssh/id_ed25519；填写后跳板机改用私钥认证",
+            |s| &mut s.new_conn.as_mut().unwrap().jump_key_path,
+        )
+        .build(p.k)
+        .key("field-jump-key");
+        let jump_key_pw = text_input(
+            &f.jump_key_passphrase,
+            "跳板机私钥口令（可选）",
+            "留空则在连接时交互输入",
+            |s| &mut s.new_conn.as_mut().unwrap().jump_key_passphrase,
+        )
+        .secure()
+        .build(p.k)
+        .key("field-jump-key-passphrase");
         let proxy = text_input(
             &f.proxy,
             "代理",
-            "socks5://127.0.0.1:1080 或 http://…",
+            "socks5://[user:pass@]host:port 或 http://[user:pass@]host:port",
             |s| &mut s.new_conn.as_mut().unwrap().proxy,
         )
         .build(p.k)
         .key("field-proxy");
         let forward = text_input(
             &f.port_forward,
-            "本地端口转发",
-            "8080:localhost:80",
+            "端口转发",
+            "8080:host:80；L:8080:host:80；R:2200:127.0.0.1:22；D:1080",
             |s| &mut s.new_conn.as_mut().unwrap().port_forward,
         )
         .build(p.k)
@@ -355,6 +372,22 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                     p,
                     pal,
                 ))
+                .child(field(
+                    "跳板机私钥路径",
+                    "field-wrap-jump-key",
+                    jump_key,
+                    None,
+                    p,
+                    pal,
+                ))
+                .child(field(
+                    "跳板机私钥口令",
+                    "field-wrap-jump-key-passphrase",
+                    jump_key_pw,
+                    None,
+                    p,
+                    pal,
+                ))
                 .child(proxy)
                 .child(forward)
                 .child(
@@ -370,7 +403,7 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                 )
                 .child(
                     Checkbox::new(f.accept_unknown_host)
-                        .label("首次连接自动接受主机密钥")
+                        .label("首次连接自动接受主机密钥（不询问）")
                         .on_toggle(|s: &mut AppState| {
                             if let Some(f) = &mut s.new_conn {
                                 f.accept_unknown_host = !f.accept_unknown_host;
@@ -378,6 +411,17 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                         })
                         .build(p.k)
                         .key("checkbox-accept-host-key"),
+                )
+                .child(
+                    Checkbox::new(f.strict_host_key)
+                        .label("严格校验主机密钥（拒绝未知主机）")
+                        .on_toggle(|s: &mut AppState| {
+                            if let Some(f) = &mut s.new_conn {
+                                f.strict_host_key = !f.strict_host_key;
+                            }
+                        })
+                        .build(p.k)
+                        .key("checkbox-strict-host-key"),
                 )
                 .child(startup),
         );

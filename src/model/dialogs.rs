@@ -12,6 +12,8 @@ pub enum PromptAction {
     RenameTab { tab_id: TabId },
     NewSftpDir { tab_id: TabId },
     RenameSftpEntry { tab_id: TabId, from: String },
+    MoveSftpEntry { tab_id: TabId, from: String },
+    ChmodSftpEntry { tab_id: TabId, from: String },
 }
 
 /// Lightweight single-line modal prompt (folder/tab/SFTP name input).
@@ -39,6 +41,17 @@ pub enum ConfirmAction {
         local: std::path::PathBuf,
         name: String,
         remote: String,
+    },
+    TrustHostKey {
+        tab_id: TabId,
+        host: String,
+        port: u16,
+        algorithm: String,
+        base64_key: String,
+    },
+    PasteText {
+        tab_id: TabId,
+        text: String,
     },
 }
 

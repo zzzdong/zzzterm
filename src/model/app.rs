@@ -80,6 +80,12 @@ pub struct AppState {
     last_session_sig: String,
     /// Last settings snapshot persisted (change-detection cache for crash-safe settings).
     settings_persist_sig: String,
+    /// Visual bell flash deadline (`now`);
+    pub bell_flash_until: f64,
+    /// Active pressed mouse button per pane for app-mouse passthrough `(tab, right, button)`.
+    pub mouse_pressed: Option<(TabId, bool, u8)>,
+    /// Known-hosts management modal visibility.
+    pub known_hosts_open: bool,
 }
 
 impl Default for AppState {
@@ -93,16 +99,18 @@ impl AppState {
     /// starts with an empty workspace.
     pub fn new() -> Self {
         let settings = SettingsState::load();
-        let (hosts, folders, next_host_id, next_folder_id) = match crate::store::load_workspace() {
-            Some(mut ws) => {
-                for h in &mut ws.hosts {
-                    h.status = HostStatus::Disconnected;
-                    h.open_tab = None;
+        let (mut hosts, folders, next_host_id, next_folder_id) =
+            match crate::store::load_workspace() {
+                Some(mut ws) => {
+                    for h in &mut ws.hosts {
+                        h.status = HostStatus::Disconnected;
+                        h.open_tab = None;
+                    }
+                    (ws.hosts, ws.folders, ws.next_host_id, ws.next_folder_id)
                 }
-                (ws.hosts, ws.folders, ws.next_host_id, ws.next_folder_id)
-            }
-            None => (Vec::new(), Vec::new(), 1, 1),
-        };
+                None => (Vec::new(), Vec::new(), 1, 1),
+            };
+        crate::secrets::SecretsVault::default_store().apply_to_hosts(&mut hosts);
         let sftp_state = SftpState {
             download_dir: settings.download_dir.clone(),
             download_dir_edit: TextEdit::new(&settings.download_dir),
@@ -154,6 +162,9 @@ impl AppState {
             local_shells: crate::local_shell::LocalShell::discover_shells(),
             last_session_sig: String::new(),
             settings_persist_sig: settings_sig,
+            bell_flash_until: 0.0,
+            mouse_pressed: None,
+            known_hosts_open: false,
         };
         if state.settings.restore_session {
             state.restore_session_from_disk();
@@ -481,11 +492,12 @@ impl AppState {
             host_key_policy: if self.settings.strict_host_key {
                 HostKeyPolicy::Strict
             } else {
-                HostKeyPolicy::Accept
+                HostKeyPolicy::Ask
             },
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            agent_forwarding: self.settings.agent_forwarding,
             known_hosts_path: None,
             host_key_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
@@ -523,7 +535,10 @@ impl AppState {
                 t
             })
         }) {
-            Some(t) => t,
+            Some(mut t) => {
+                t.agent_forwarding = self.settings.agent_forwarding;
+                t
+            }
             None => return false,
         };
         let host_id = tab.host_id;
@@ -676,7 +691,8 @@ impl AppState {
         }
         self.palette.close();
         let mut form = NewConnectionForm::new();
-        form.accept_unknown_host = !self.settings.strict_host_key;
+        form.accept_unknown_host = false;
+        form.strict_host_key = self.settings.strict_host_key;
         form.keepalive = self.settings.keepalive;
         self.new_conn = Some(form);
     }
@@ -816,10 +832,26 @@ impl AppState {
             .collect()
     }
 
-    /// Writes hosts, folders and id counters to the workspace file.
+    /// Writes hosts, folders and id counters to the workspace file. Secrets are never written
+    /// to the workspace; remembered ones are stored in the credential vault instead.
     pub fn persist_workspace(&self) -> Result<(), String> {
+        let vault_path = crate::store::config_dir().join("secrets.conf");
+        let mut vault = crate::secrets::SecretsVault::new(vault_path);
+        vault.save_for_hosts(&self.main.hosts)?;
+        let hosts = {
+            let mut copy = self.main.hosts.clone();
+            for h in &mut copy {
+                h.password.clear();
+                h.key_passphrase.clear();
+                if let Some(jump) = h.jump.as_mut() {
+                    jump.password.clear();
+                    jump.key_passphrase.clear();
+                }
+            }
+            copy
+        };
         let data = crate::store::WorkspaceData {
-            hosts: Self::hosts_for_storage(&self.main.hosts),
+            hosts,
             folders: self.main.folders.clone(),
             next_host_id: self.next_host_id,
             next_folder_id: self.main.next_folder_id,
@@ -950,6 +982,27 @@ impl AppState {
                     return false;
                 }
                 self.sftp_rename_in(tab_id, &from, &name);
+            }
+            PromptAction::MoveSftpEntry { tab_id, from } => {
+                if name.chars().any(char::is_control) {
+                    prompt.error = Some("路径包含非法字符".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                }
+                self.sftp_move_in(tab_id, &from, &name);
+            }
+            PromptAction::ChmodSftpEntry { tab_id, from } => {
+                let Ok(mode) = u32::from_str_radix(name.trim(), 8) else {
+                    prompt.error = Some("权限须为八进制数字，例如 644 或 755".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                };
+                if mode > 0o7777 {
+                    prompt.error = Some("权限超出范围 (最大 7777)".to_string());
+                    self.prompt = Some(prompt);
+                    return false;
+                }
+                self.sftp_chmod_in(tab_id, &from, mode);
             }
         }
         if persist_workspace {
@@ -1134,7 +1187,8 @@ impl AppState {
         let host_idx = self.main.hosts.iter().position(|h| h.id == host_id)?;
         self.main.selected_host = Some(host_id);
         let (cols, lines) = self.term_viewport_cells;
-        let target = self.main.hosts[host_idx].to_target(cols, lines);
+        let mut target = self.main.hosts[host_idx].to_target(cols, lines);
+        target.agent_forwarding = self.settings.agent_forwarding;
         let label = format!("{}@{}:{}", target.username, target.host, target.port);
         let title = self.main.hosts[host_idx].name.clone();
         let username_host = format!(
@@ -1584,6 +1638,36 @@ impl AppState {
         if text.is_empty() {
             return;
         }
+        // Multi-line paste can execute unintended commands; require explicit confirmation.
+        if text.contains('\n') || text.contains('\r') {
+            let lines = text.lines().count().max(1);
+            let preview: String = text.chars().take(200).collect();
+            self.confirm = Some(ConfirmDialog {
+                title: "确认粘贴多行文本".to_string(),
+                message: format!(
+                    "即将向终端粘贴 {lines} 行文本：\n{}{}",
+                    preview.replace('\r', "\\r").replace('\n', "\\n"),
+                    if text.chars().count() > 200 {
+                        "…"
+                    } else {
+                        ""
+                    }
+                ),
+                confirm_label: "粘贴".to_string(),
+                action: ConfirmAction::PasteText {
+                    tab_id,
+                    text: text.to_string(),
+                },
+            });
+            return;
+        }
+        self.paste_text_confirmed(tab_id, text);
+    }
+
+    fn paste_text_confirmed(&mut self, tab_id: TabId, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.sel_all = false;
             tab.term.clear_selection();
@@ -1592,7 +1676,17 @@ impl AppState {
             }
             let term = tab.focused_term_mut();
             term.scroll_to_bottom();
-            term.send_input(text.as_bytes().to_vec());
+            let bracketed = term.bracketed_paste();
+            let payload = if bracketed {
+                let mut bytes = Vec::with_capacity(text.len() + 12);
+                bytes.extend_from_slice(b"\x1b[200~");
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(b"\x1b[201~");
+                bytes
+            } else {
+                text.as_bytes().to_vec()
+            };
+            term.send_input(payload);
         }
     }
 
@@ -1942,12 +2036,19 @@ impl AppState {
             }
             let id = self.next_host_id;
             self.next_host_id += 1;
-            let jump = h
+            let mut jump = h
                 .proxy_jump
                 .as_deref()
                 .and_then(|spec| parse_jump_spec(spec, &h.user, ""));
+            // Reuse the imported identity file for the bastion when none was specified.
             let (auth, key_path) = match h.identity_file {
-                Some(path) => (AuthMethod::PrivateKey, path),
+                Some(path) => {
+                    if let Some(j) = jump.as_mut() {
+                        j.auth = AuthMethod::PrivateKey;
+                        j.key_path = crate::store::expand_tilde(&path);
+                    }
+                    (AuthMethod::PrivateKey, path)
+                }
                 None => (AuthMethod::Agent, String::new()),
             };
             self.main.hosts.push(HostEntry {
@@ -1960,7 +2061,8 @@ impl AppState {
                 key_path,
                 jump,
                 keepalive: self.settings.keepalive,
-                accept_unknown_host: !self.settings.strict_host_key,
+                accept_unknown_host: false,
+                strict_host_key: self.settings.strict_host_key,
                 ..HostEntry::default()
             });
             added += 1;
@@ -2169,6 +2271,10 @@ impl AppState {
             self.set_sftp_error(tab_id, "本地文件名包含 SFTP 不支持的字符");
             return;
         }
+        if local.is_dir() {
+            self.sftp_upload_local_dir(tab_id, &local);
+            return;
+        }
         let Some((cwd, files, session_ready)) =
             self.main.tabs.iter().find(|t| t.id == tab_id).map(|t| {
                 (
@@ -2196,7 +2302,7 @@ impl AppState {
         if exists {
             match self.settings.overwrite_policy {
                 OverwritePolicy::Overwrite => {
-                    self.enqueue_transfer(tab_id, name, true, local, remote);
+                    self.enqueue_transfer(tab_id, name, true, local, remote, true);
                 }
                 OverwritePolicy::Skip => {
                     self.set_sftp_error(tab_id, &format!("{name} 已存在，已按覆盖策略跳过"));
@@ -2217,7 +2323,56 @@ impl AppState {
             }
             return;
         }
-        self.enqueue_transfer(tab_id, name, true, local, remote);
+        self.enqueue_transfer(tab_id, name, true, local, remote, false);
+    }
+
+    /// Recursively uploads a local directory into the current remote directory.
+    fn sftp_upload_local_dir(&mut self, tab_id: TabId, root: &std::path::Path) {
+        let Some(root_name) = root.file_name().map(|s| s.to_string_lossy().to_string()) else {
+            return;
+        };
+        if !valid_sftp_name(&root_name) {
+            self.set_sftp_error(tab_id, "目录名包含 SFTP 不支持的字符");
+            return;
+        }
+        let Some(cwd) = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.sftp.cwd.clone())
+        else {
+            return;
+        };
+        let overwrite = self.settings.overwrite_policy == OverwritePolicy::Overwrite;
+        let mut files = Vec::new();
+        collect_local_files(root, &root_name, &mut files);
+        if files.is_empty() {
+            self.set_sftp_error(tab_id, "本地目录为空");
+            return;
+        }
+        for (local_path, relative) in files {
+            let name = local_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let base = cwd.trim_end_matches('/');
+            let remote = format!("{base}/{relative}");
+            if let Some(parent_remote) = remote.rsplit_once('/').map(|(d, _)| d.to_string())
+                && parent_remote != cwd
+                && let Some(session) = self
+                    .main
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.term.session.as_ref())
+            {
+                let _ = session.sftp_tx.send(SftpCommand::Mkdir {
+                    path: parent_remote,
+                });
+            }
+            self.enqueue_transfer(tab_id, name, true, local_path, remote, overwrite);
+        }
     }
 
     pub fn sftp_download_selected(&mut self) {
@@ -2318,7 +2473,7 @@ impl AppState {
             return;
         };
         let remote = posix_join(&cwd, &name);
-        self.enqueue_transfer(tab_id, name, false, local, remote);
+        self.enqueue_transfer(tab_id, name, false, local, remote, true);
     }
 
     fn enqueue_transfer(
@@ -2328,6 +2483,7 @@ impl AppState {
         is_upload: bool,
         local: std::path::PathBuf,
         remote: String,
+        overwrite: bool,
     ) {
         let has_session = self
             .main
@@ -2348,6 +2504,7 @@ impl AppState {
             is_upload,
             local,
             remote,
+            overwrite,
             progress: 0.0,
             speed: String::new(),
             eta: "排队中".into(),
@@ -2431,6 +2588,7 @@ impl AppState {
                     id,
                     local: item.local.clone(),
                     remote: item.remote.clone(),
+                    overwrite: item.overwrite,
                 }
             } else {
                 SftpCommand::Download {
@@ -2564,6 +2722,119 @@ impl AppState {
         });
     }
 
+    /// Opens the prompt to move the selected remote entry to another remote path.
+    pub fn sftp_request_move(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        let selected = self.sftp_selected_entries();
+        if selected.len() != 1 {
+            self.set_sftp_error(tab_id, "请选择一个要移动的项目");
+            return;
+        }
+        let (from, _) = selected[0].clone();
+        let current = self
+            .active_tab()
+            .map(|t| posix_join(&t.sftp.cwd, &from))
+            .unwrap_or_else(|| from.clone());
+        self.prompt = Some(PromptDialog {
+            title: "移动远程项目".to_string(),
+            placeholder: "目标绝对路径（也可填新名称）".to_string(),
+            edit: TextEdit::new(current),
+            action: PromptAction::MoveSftpEntry { tab_id, from },
+            error: None,
+        });
+    }
+
+    /// Opens the prompt to change permissions (octal) of the selected remote entry.
+    pub fn sftp_request_chmod(&mut self) {
+        let Some(tab_id) = self.main.active_tab else {
+            return;
+        };
+        let selected = self.sftp_selected_entries();
+        if selected.len() != 1 {
+            self.set_sftp_error(tab_id, "请选择一个要修改权限的项目");
+            return;
+        }
+        let (from, is_dir) = selected[0].clone();
+        self.prompt = Some(PromptDialog {
+            title: "修改权限 (chmod)".to_string(),
+            placeholder: "八进制权限，例如 644 或 755".to_string(),
+            edit: TextEdit::new(if is_dir { "755" } else { "644" }),
+            action: PromptAction::ChmodSftpEntry { tab_id, from },
+            error: None,
+        });
+    }
+
+    /// Normalizes a user-supplied remote path relative to `cwd`, rejecting traversal or
+    /// control characters. Returns `None` when invalid.
+    fn normalize_remote_target(cwd: &str, input: &str) -> Option<String> {
+        let text = input.trim();
+        if text.is_empty() || text.chars().any(|c| c.is_control() || c == '\\') {
+            return None;
+        }
+        let raw = if text.starts_with('/') {
+            text.to_string()
+        } else if cwd.is_empty() || cwd == "/" {
+            format!("/{text}")
+        } else {
+            format!("{}/{}", cwd.trim_end_matches('/'), text)
+        };
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                s => segments.push(s),
+            }
+        }
+        Some(format!("/{}", segments.join("/")))
+    }
+
+    pub fn sftp_move_in(&mut self, tab_id: TabId, from: &str, to: &str) {
+        let ctx = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let session = t.term.session.as_ref()?;
+                let from_path = posix_join(&t.sftp.cwd, from);
+                let to_path = Self::normalize_remote_target(&t.sftp.cwd, to)?;
+                Some((session.sftp_tx.clone(), from_path, to_path))
+            });
+        let Some((tx, from_path, to_path)) = ctx else {
+            self.set_sftp_error(tab_id, "目标路径非法或会话未就绪");
+            return;
+        };
+        if from_path == to_path {
+            return;
+        }
+        let _ = tx.send(SftpCommand::Rename {
+            from: from_path,
+            to: to_path,
+        });
+    }
+
+    pub fn sftp_chmod_in(&mut self, tab_id: TabId, from: &str, mode: u32) {
+        let ctx = self
+            .main
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let session = t.term.session.as_ref()?;
+                Some((session.sftp_tx.clone(), posix_join(&t.sftp.cwd, from)))
+            });
+        let Some((tx, path)) = ctx else {
+            self.set_sftp_error(tab_id, "SFTP 会话未就绪");
+            return;
+        };
+        let _ = tx.send(SftpCommand::Chmod { path, mode });
+    }
+
     /// Opens a confirmation dialog to delete the selected remote entries.
     pub fn sftp_delete_selected(&mut self) {
         let Some(tab_id) = self.main.active_tab else {
@@ -2627,6 +2898,33 @@ impl AppState {
                     }
                 }
             }
+            ConfirmAction::TrustHostKey {
+                tab_id,
+                host,
+                port,
+                algorithm,
+                base64_key,
+            } => {
+                let path = crate::known_hosts::KnownHosts::default_store()
+                    .path()
+                    .clone();
+                if let Err(e) = crate::known_hosts::record_confirmed_key(
+                    &path,
+                    &host,
+                    port,
+                    &algorithm,
+                    &base64_key,
+                ) {
+                    if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.conn = ConnectionStatus::Error(e);
+                    }
+                } else {
+                    self.reconnect_tab(tab_id);
+                }
+            }
+            ConfirmAction::PasteText { tab_id, text } => {
+                self.paste_text_confirmed(tab_id, &text);
+            }
             ConfirmAction::OverwriteUpload {
                 tab_id,
                 local,
@@ -2636,7 +2934,7 @@ impl AppState {
                 if self.sftp_tab_zmodem_busy(tab_id) {
                     self.set_sftp_error(tab_id, "ZMODEM 传输进行中，无法开始 SFTP 上传");
                 } else {
-                    self.enqueue_transfer(tab_id, name, true, local, remote);
+                    self.enqueue_transfer(tab_id, name, true, local, remote, true);
                 }
             }
         }
@@ -3068,6 +3366,10 @@ impl AppState {
                 pane_output = true;
                 left_output = true;
             }
+            if tab.term.take_bell() {
+                self.bell_flash_until = now + 0.15;
+                changed = true;
+            }
             // Scan terminal output for trigger matches only when new output arrived
             // and at least one trigger is configured (avoids per-poll whole-screen joins).
             if left_output && !tab.triggers.is_empty() && !tab.term.text_lines.is_empty() {
@@ -3100,6 +3402,10 @@ impl AppState {
                 if right.pump(&mut right_conn) {
                     changed = true;
                     pane_output = true;
+                }
+                if right.take_bell() {
+                    self.bell_flash_until = now + 0.15;
+                    changed = true;
                 }
                 // The split right pane is not an SFTP pane; ignore its subsystem events.
                 let _ = right.drain_sftp();
@@ -3155,6 +3461,30 @@ impl AppState {
                             );
                             changed = true;
                         }
+                        crate::known_hosts::HostKeyCheckResult::PendingConfirmation {
+                            fingerprint,
+                            host,
+                            port,
+                            algorithm,
+                            base64_key,
+                        } => {
+                            self.confirm = Some(ConfirmDialog {
+                                title: "确认未知主机密钥".to_string(),
+                                message: format!(
+                                    "{}（{}:{}）首次连接，主机密钥指纹：\n{}\n\n确认信任并保存到 known_hosts？",
+                                    tab.target_label, host, port, fingerprint
+                                ),
+                                confirm_label: "信任并重连".to_string(),
+                                action: ConfirmAction::TrustHostKey {
+                                    tab_id: tab.id,
+                                    host: host.clone(),
+                                    port: *port,
+                                    algorithm: algorithm.clone(),
+                                    base64_key: base64_key.clone(),
+                                },
+                            });
+                            changed = true;
+                        }
                         _ => {}
                     }
                 }
@@ -3202,6 +3532,30 @@ impl AppState {
                                 )),
                             tx,
                         );
+                        changed = true;
+                    }
+                    crate::known_hosts::HostKeyCheckResult::PendingConfirmation {
+                        fingerprint,
+                        host,
+                        port,
+                        algorithm,
+                        base64_key,
+                    } => {
+                        self.confirm = Some(ConfirmDialog {
+                            title: "确认未知主机密钥".to_string(),
+                            message: format!(
+                                "{}（{}:{}）首次连接，主机密钥指纹：\n{}\n\n确认信任并保存到 known_hosts？",
+                                tab.target_label, host, port, fingerprint
+                            ),
+                            confirm_label: "信任并重连".to_string(),
+                            action: ConfirmAction::TrustHostKey {
+                                tab_id: tab.id,
+                                host: host.clone(),
+                                port: *port,
+                                algorithm: algorithm.clone(),
+                                base64_key: base64_key.clone(),
+                            },
+                        });
                         changed = true;
                     }
                 }
@@ -3342,6 +3696,33 @@ impl AppState {
     }
 }
 
+/// Collects files under `root` as `(absolute_path, relative/posix/path)`.
+fn collect_local_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    out: &mut Vec<(std::path::PathBuf, String)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !valid_sftp_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let relative = format!("{prefix}/{name}");
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            collect_local_files(&path, &relative, out);
+        } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push((path, relative));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3457,6 +3838,7 @@ mod tests {
             is_upload: true,
             local: std::path::PathBuf::new(),
             remote: String::new(),
+            overwrite: false,
             progress: 0.2,
             speed: "1 MB/s".into(),
             eta: "10s".into(),
@@ -3564,6 +3946,7 @@ mod tests {
             f.auth = AuthMethod::Password;
             f.startup_command = TextEdit::new("tmux");
             f.accept_unknown_host = false;
+            f.strict_host_key = true;
             f.keepalive = false;
         }
         assert!(s.save_new_connection(false));
@@ -4455,5 +4838,207 @@ mod tests {
         });
         s.delete_folder(2001);
         assert!(!s.main.folders.iter().any(|f| f.id == 2001 || f.id == 2002));
+    }
+
+    #[test]
+    fn remembered_secrets_use_vault_and_never_workspace_plaintext() {
+        let mut s = fresh_state("vault-persist");
+        s.open_new_connection();
+        {
+            let f = s.new_conn.as_mut().unwrap();
+            f.name = TextEdit::new("vaulted-host");
+            f.host = TextEdit::new("192.0.2.11");
+            f.username = TextEdit::new("ops");
+            f.password = TextEdit::new("vault-secret");
+            f.save_to_keychain = true;
+        }
+        assert!(s.save_new_connection(false));
+        let workspace = std::fs::read_to_string(crate::store::workspace_path()).unwrap();
+        assert!(
+            !workspace.contains("vault-secret"),
+            "workspace.conf must never contain plaintext secrets"
+        );
+        let reloaded = AppState::new();
+        let h = reloaded
+            .main
+            .hosts
+            .iter()
+            .find(|h| h.name == "vaulted-host")
+            .unwrap();
+        assert_eq!(h.password, "vault-secret");
+    }
+
+    #[test]
+    fn multiline_paste_requires_confirmation_and_uses_bracketed_paste() {
+        let mut s = fresh_state("paste-confirm");
+        let id = s.open_offline_tab("paste", "test", b"");
+        let (handle, mut cmd_rx, _sftp_rx) = crate::transport::test_session_handle();
+        {
+            let tab = s.main.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.term.session = Some(handle);
+            tab.term.feed(b"\x1b[?2004h");
+        }
+        s.paste_text_into_tab(id, "one\ntwo");
+        assert!(matches!(
+            s.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::PasteText { .. })
+        ));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "must not paste before confirmation"
+        );
+        assert!(s.accept_confirm());
+        let payload = match cmd_rx.try_recv().unwrap() {
+            crate::transport::TransportCommand::Input(bytes) => bytes,
+            other => panic!("expected input, got {other:?}"),
+        };
+        assert_eq!(payload, b"\x1b[200~one\ntwo\x1b[201~");
+
+        // Single-line paste bypasses confirmation and has no bracketed wrappers when mode off.
+        s.main
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .term
+            .feed(b"\x1b[?2004l");
+        s.paste_text_into_tab(id, "plain");
+        assert!(s.confirm.is_none());
+        let payload = match cmd_rx.try_recv().unwrap() {
+            crate::transport::TransportCommand::Input(bytes) => bytes,
+            other => panic!("expected input, got {other:?}"),
+        };
+        assert_eq!(payload, b"plain");
+    }
+
+    #[test]
+    fn unknown_host_key_ask_policy_confirm_records_known_hosts() {
+        let mut s = fresh_state("trust-host-key");
+        let id = s.open_offline_tab("trust", "test", b"");
+        s.confirm = Some(ConfirmDialog {
+            title: "确认未知主机密钥".into(),
+            message: "m".into(),
+            confirm_label: "信任并重连".into(),
+            action: ConfirmAction::TrustHostKey {
+                tab_id: id,
+                host: "trust.example".into(),
+                port: 2222,
+                algorithm: "ssh-ed25519".into(),
+                base64_key: "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            },
+        });
+        assert!(s.accept_confirm());
+        let path = crate::store::config_dir().join("known_hosts");
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("[trust.example]:2222 ssh-ed25519 "));
+        // Default host policy for hosts without auto-accept or strict is Ask.
+        let host = HostEntry {
+            accept_unknown_host: false,
+            strict_host_key: false,
+            ..HostEntry::default()
+        };
+        assert_eq!(host.to_target(80, 24).host_key_policy, HostKeyPolicy::Ask);
+        let strict = HostEntry {
+            strict_host_key: true,
+            ..HostEntry::default()
+        };
+        assert_eq!(
+            strict.to_target(80, 24).host_key_policy,
+            HostKeyPolicy::Strict
+        );
+    }
+
+    #[test]
+    fn sftp_move_chmod_and_upload_overwrite_flag() {
+        let mut s = fresh_state("sftp-move-chmod");
+        let (id, mut sftp_rx) = sftp_test_tab(&mut s, "move");
+        s.sftp_move_in(id, "a.txt", "sub/b.txt");
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Rename { from, to } => {
+                assert_eq!(from, "/remote/a.txt");
+                assert_eq!(to, "/remote/sub/b.txt");
+            }
+            other => panic!("expected Rename, got {other:?}"),
+        }
+        s.sftp_move_in(id, "a.txt", "/abs/../target.txt");
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Rename { to, .. } => assert_eq!(to, "/target.txt"),
+            other => panic!("expected Rename, got {other:?}"),
+        }
+        s.sftp_chmod_in(id, "a.txt", 0o640);
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Chmod { path, mode } => {
+                assert_eq!(path, "/remote/a.txt");
+                assert_eq!(mode, 0o640);
+            }
+            other => panic!("expected Chmod, got {other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("zzzterm-sftp-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("up.txt");
+        std::fs::write(&local, b"hi").unwrap();
+        s.sftp_upload_local(local.clone());
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Upload {
+                remote, overwrite, ..
+            } => {
+                assert_eq!(remote, "/remote/up.txt");
+                assert!(!overwrite);
+            }
+            other => panic!("expected Upload, got {other:?}"),
+        }
+        s.main.tabs[0].sftp.files.push(FileEntry {
+            kind: FileKind::File,
+            name: "up.txt".into(),
+            meta: "2 B".into(),
+        });
+        s.settings.overwrite_policy = OverwritePolicy::Overwrite;
+        s.sftp_upload_local(local);
+        match sftp_rx.try_recv().unwrap() {
+            SftpCommand::Upload { overwrite, .. } => assert!(overwrite),
+            other => panic!("expected confirmed-overwrite Upload, got {other:?}"),
+        }
+
+        // Recursive local directory upload enqueues files under the remote directory tree.
+        s.settings.overwrite_policy = OverwritePolicy::Ask;
+        s.main.transfers.clear();
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("a.txt"), b"a").unwrap();
+        std::fs::write(tree.join("sub").join("b.txt"), b"b").unwrap();
+        let before = s.main.transfers.len();
+        s.sftp_upload_local(tree);
+        let mut uploads = Vec::new();
+        while let Ok(cmd) = sftp_rx.try_recv() {
+            match cmd {
+                SftpCommand::Upload {
+                    local,
+                    remote,
+                    overwrite,
+                    ..
+                } => {
+                    assert!(!overwrite);
+                    uploads.push((
+                        local.file_name().unwrap().to_string_lossy().into_owned(),
+                        remote,
+                    ));
+                }
+                SftpCommand::Mkdir { .. } => {}
+                _ => {}
+            }
+        }
+        uploads.sort();
+        assert_eq!(
+            uploads,
+            vec![
+                ("a.txt".to_string(), "/remote/tree/a.txt".to_string()),
+                ("b.txt".to_string(), "/remote/tree/sub/b.txt".to_string())
+            ]
+        );
+        assert_eq!(s.main.transfers.len(), before + 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
