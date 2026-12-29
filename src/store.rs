@@ -76,6 +76,36 @@ pub fn session_path() -> PathBuf {
     config_dir().join("session.conf")
 }
 
+/// Default SFTP/ZMODEM download directory (`~/Downloads`, temp fallback).
+pub fn default_download_dir() -> PathBuf {
+    home_dir()
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|| std::env::temp_dir().join("zzzterm-downloads"))
+}
+
+/// Expands a leading `~` against `home`; pure helper used by [`expand_tilde`] and tests.
+pub(crate) fn expand_home_path(path: &str, home: Option<&std::path::Path>) -> String {
+    let trimmed = path.trim();
+    let Some(home) = home else {
+        return trimmed.to_string();
+    };
+    if trimmed == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+/// Expands a leading `~` in a user-entered path.
+pub fn expand_tilde(path: &str) -> String {
+    expand_home_path(path, home_dir().as_deref())
+}
+
 /// Creates a directory for private config files with owner-only permissions on Unix.
 pub(crate) fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -283,7 +313,41 @@ pub fn load_workspace() -> Option<WorkspaceData> {
     if data.next_folder_id == 0 {
         data.next_folder_id = 1002;
     }
+    sanitize_folder_parents(&mut data.folders);
     Some(data)
+}
+
+/// Drops invalid parent links (missing parents, self-parents and multi-node cycles)
+/// so a hand-edited/corrupted workspace file can never make recursive tree walks loop.
+pub(crate) fn sanitize_folder_parents(folders: &mut [FolderEntry]) {
+    use std::collections::HashMap;
+    let parents: HashMap<u64, Option<u64>> = folders.iter().map(|f| (f.id, f.parent_id)).collect();
+    let mut broken = Vec::new();
+    for f in folders.iter() {
+        if let Some(mut cur) = f.parent_id {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(f.id);
+            loop {
+                if !seen.insert(cur) {
+                    broken.push(f.id);
+                    break;
+                }
+                match parents.get(&cur).copied() {
+                    Some(Some(next)) => cur = next,
+                    Some(None) => break,
+                    None => {
+                        broken.push(f.id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for f in folders.iter_mut() {
+        if broken.contains(&f.id) {
+            f.parent_id = None;
+        }
+    }
 }
 
 fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
@@ -329,6 +393,7 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
         .get(22)
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let persist_secrets = parts.get(23).is_none_or(|v| parse_bool(v));
     let jump = if jump_host.is_empty() {
         None
     } else {
@@ -361,6 +426,7 @@ fn parse_host_record(parts: &[&str]) -> Option<HostEntry> {
         accept_unknown_host,
         startup_command,
         last_used,
+        persist_secrets,
     })
 }
 
@@ -425,6 +491,7 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
             u8::from(h.accept_unknown_host).to_string(),
             escape_field(&h.startup_command),
             h.last_used.to_string(),
+            u8::from(h.persist_secrets).to_string(),
         ];
         out.push_str(&fields.join("\t"));
         out.push('\n');
@@ -713,6 +780,7 @@ mod tests {
             accept_unknown_host: false,
             startup_command: "tmux attach || tmux".into(),
             last_used: 1_700_000_000,
+            persist_secrets: false,
         };
         let data = WorkspaceData {
             hosts: vec![host],
@@ -751,6 +819,43 @@ mod tests {
         assert!(!h.accept_unknown_host);
         assert_eq!(h.startup_command, "tmux attach || tmux");
         assert_eq!(h.last_used, 1_700_000_000);
+        assert!(!h.persist_secrets);
+        set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_home_path_handles_tilde_and_plain_paths() {
+        let home = std::path::Path::new("/home/tester");
+        assert_eq!(
+            expand_home_path("~/.ssh/id_ed25519", Some(home)),
+            home.join(".ssh/id_ed25519").to_string_lossy()
+        );
+        assert_eq!(expand_home_path("~", Some(home)), home.to_string_lossy());
+        assert_eq!(expand_home_path(" /abs/key ", Some(home)), "/abs/key");
+        assert_eq!(expand_home_path("~/.ssh/key", None), "~/.ssh/key");
+    }
+
+    #[test]
+    fn load_workspace_breaks_folder_cycles_and_orphans() {
+        let dir = temp_dir("folder-cycle");
+        set_config_dir_override(Some(dir.clone()));
+        std::fs::write(
+            workspace_path(),
+            "zzzterm-workspace\t1\n\
+             folder\t1\t2\t1\ta\n\
+             folder\t2\t1\t1\tb\n\
+             folder\t3\t3\t1\tself\n\
+             folder\t4\t999\t1\torphan\n",
+        )
+        .unwrap();
+        let loaded = load_workspace().unwrap();
+        for f in &loaded.folders {
+            assert_eq!(f.parent_id, None, "broken parent dropped for {}", f.name);
+        }
+        // Building the sidebar tree must terminate on the sanitized data.
+        let tree = crate::model::AppState::build_sidebar_tree(&loaded.folders, &[], None);
+        assert_eq!(tree.len(), 4);
         set_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

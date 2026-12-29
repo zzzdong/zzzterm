@@ -154,6 +154,8 @@ pub struct SettingsState {
     pub zmodem_enabled: bool,
     pub sftp_concurrency: u32,
     pub overwrite_policy: OverwritePolicy,
+    /// Default local download directory for SFTP/ZMODEM.
+    pub download_dir: String,
     // Local shell
     pub local_shell_command: String,
 }
@@ -194,6 +196,9 @@ impl Default for SettingsState {
             zmodem_enabled: true,
             sftp_concurrency: 3,
             overwrite_policy: OverwritePolicy::Ask,
+            download_dir: crate::store::default_download_dir()
+                .to_string_lossy()
+                .into_owned(),
             local_shell_command: String::new(),
         }
     }
@@ -242,6 +247,7 @@ impl SettingsState {
                 self.zmodem_enabled = def.zmodem_enabled;
                 self.sftp_concurrency = def.sftp_concurrency;
                 self.overwrite_policy = def.overwrite_policy;
+                self.download_dir = def.download_dir.clone();
             }
             Section::Shortcuts | Section::About => {}
         }
@@ -281,20 +287,16 @@ impl SettingsState {
         }
     }
 
-    pub fn persist(&self) -> Result<(), String> {
-        let Some(path) = Self::save_path() else {
-            return Err("HOME not set".into());
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let body = format!(
+    /// Canonical persisted representation (also used for change detection by `pump`).
+    pub fn serialized(&self) -> String {
+        format!(
             "theme={}\ndensity={}\nui_scale={}\nshow_status_bar={}\nfrosted_sidebar={}\nsidebar_width={}\n\
              restore_session={}\ncheck_updates={}\nsort_by_recent={}\nexport_include_secrets={}\n\
              cursor_blink={}\ncursor_shape_idx={}\nfont_size={}\nscrollback_lines={}\n\
              font_family={}\ncolor_scheme={}\nencoding={}\n\
              keepalive={}\nagent_forwarding={}\nstrict_host_key={}\nssh_config_path={}\n\
-             zmodem_enabled={}\nsftp_concurrency={}\noverwrite_policy={}\nlocal_shell_command={}\n",
+             zmodem_enabled={}\nsftp_concurrency={}\noverwrite_policy={}\n\
+             download_dir={}\nlocal_shell_command={}\n",
             self.theme.index(),
             theme::density_index(self.density),
             self.ui_scale,
@@ -319,9 +321,17 @@ impl SettingsState {
             self.zmodem_enabled as u8,
             self.sftp_concurrency,
             self.overwrite_policy.index(),
+            crate::store::escape_field(&self.download_dir),
             crate::store::escape_field(&self.local_shell_command),
-        );
-        std::fs::write(path, body).map_err(|e| e.to_string())
+        )
+    }
+
+    pub fn persist(&self) -> Result<(), String> {
+        let Some(path) = Self::save_path() else {
+            return Err("HOME not set".into());
+        };
+        crate::store::write_private_file(&path, self.serialized().as_bytes(), false)
+            .map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     pub fn load() -> Self {
@@ -371,13 +381,15 @@ impl SettingsState {
                         }
                     }
                     "font_size" => {
-                        if let Ok(f) = v.parse::<f32>() {
-                            s.font_size = f;
+                        if let Ok(f) = v.parse::<f32>()
+                            && f.is_finite()
+                        {
+                            s.font_size = f.clamp(1.0, 72.0);
                         }
                     }
                     "scrollback_lines" => {
                         if let Ok(n) = v.parse::<u32>() {
-                            s.scrollback_lines = n;
+                            s.scrollback_lines = n.clamp(100, 100_000);
                         }
                     }
                     "font_family" => {
@@ -409,6 +421,12 @@ impl SettingsState {
                             s.overwrite_policy = OverwritePolicy::from_index(i);
                         }
                     }
+                    "download_dir" => {
+                        let val = crate::store::unescape_field(v);
+                        if !val.trim().is_empty() {
+                            s.download_dir = val;
+                        }
+                    }
                     "local_shell_command" => {
                         s.local_shell_command = crate::store::unescape_field(v);
                     }
@@ -416,6 +434,12 @@ impl SettingsState {
                 }
             }
         }
+        // Keep the edit buffers matching sanitized persisted values.
+        s.font_size_edit = TextEdit::new(format!("{:.1}", s.font_size));
+        s.scrollback_edit = TextEdit::new(s.scrollback_lines.to_string());
+        s.font_family_edit = TextEdit::new(s.font_family.clone());
+        s.encoding_edit = TextEdit::new(s.encoding.clone());
+        s.ssh_config_path_edit = TextEdit::new(s.ssh_config_path.clone());
         s
     }
 }
@@ -445,6 +469,37 @@ mod tests {
         let loaded = SettingsState::load();
         assert_eq!(loaded.local_shell_command, s.local_shell_command);
         assert_eq!(loaded.ssh_config_path, s.ssh_config_path);
+        SettingsState::set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_clamps_corrupt_numeric_settings_and_syncs_edit_buffers() {
+        let dir = std::env::temp_dir().join(format!(
+            "zzzterm-settings-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SettingsState::set_config_dir_override(Some(dir.clone()));
+        std::fs::write(
+            crate::store::settings_path(),
+            "font_size=9999\nscrollback_lines=999999999\ndownload_dir=/tmp/dl\n",
+        )
+        .unwrap();
+        let loaded = SettingsState::load();
+        assert_eq!(loaded.font_size, 72.0);
+        assert_eq!(loaded.scrollback_lines, 100_000);
+        assert_eq!(loaded.font_size_edit.text, "72.0");
+        assert_eq!(loaded.scrollback_edit.text, "100000");
+        assert_eq!(loaded.download_dir, "/tmp/dl");
+        loaded.persist().unwrap();
+        let reloaded = SettingsState::load();
+        assert_eq!(reloaded.download_dir, "/tmp/dl");
         SettingsState::set_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

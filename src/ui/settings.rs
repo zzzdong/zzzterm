@@ -545,10 +545,21 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                 )
                 .row(
                     SettingsRow::new("row-download-dir", "默认下载目录")
+                        .description("SFTP 与 ZMODEM 下载保存的本地目录")
                         .control(
-                            text(s.main.sftp.download_dir.clone())
-                                .font(p.meta())
-                                .color(p.muted()),
+                            TextInput::new(&s.main.sftp.download_dir_edit)
+                                .placeholder("~/Downloads")
+                                .width(Some(260.0))
+                                .on_edit(|s: &mut AppState| {
+                                    let value =
+                                        s.main.sftp.download_dir_edit.text.trim().to_string();
+                                    if !value.is_empty() {
+                                        s.settings.download_dir = value.clone();
+                                        s.main.sftp.download_dir = value;
+                                    }
+                                    &mut s.main.sftp.download_dir_edit
+                                })
+                                .build(p.k),
                         )
                         .build(p),
                 )
@@ -689,6 +700,10 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
     .on_confirm(|s: &mut AppState, tx: &mut Tx| {
         let sec = s.settings.active_section;
         s.settings.reset_section(sec);
+        if sec == Section::Transfer {
+            s.main.sftp.download_dir = s.settings.download_dir.clone();
+            s.main.sftp.download_dir_edit = rune::TextEdit::new(&s.settings.download_dir);
+        }
         s.sync_appearance();
         tx.instant();
     })

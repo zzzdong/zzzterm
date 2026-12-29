@@ -175,6 +175,21 @@ impl Palette {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_color_schemes_report_their_own_dark_flag() {
+        // The UI chrome derives its dark/light mode from the resolved palette, so an
+        // explicit light/dark scheme must not disagree with a stored ThemeMode.
+        for mode in ThemeMode::ALL {
+            assert!(!Palette::resolve(mode, ColorScheme::TokyoDay, true).dark);
+            assert!(Palette::resolve(mode, ColorScheme::SolarizedDark, false).dark);
+        }
+    }
+}
+
 pub const MONO_STACK: &str =
     "JetBrains Mono, Fira Code, Cascadia Code, SF Mono, Menlo, Consolas, IBM Plex Mono, monospace";
 

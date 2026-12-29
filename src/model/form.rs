@@ -109,9 +109,10 @@ impl NewConnectionForm {
             username: TextEdit::new(h.username.clone()),
             auth: h.auth,
             password: TextEdit::new(h.password.clone()),
-            save_to_keychain: !h.password.is_empty()
-                || !h.key_passphrase.is_empty()
-                || h.jump.as_ref().is_some_and(|j| !j.password.is_empty()),
+            save_to_keychain: h.persist_secrets
+                && (!h.password.is_empty()
+                    || !h.key_passphrase.is_empty()
+                    || h.jump.as_ref().is_some_and(|j| !j.password.is_empty())),
             key_path: TextEdit::new(h.key_path.clone()),
             key_passphrase: TextEdit::new(h.key_passphrase.clone()),
             jump_spec: TextEdit::new(jump_spec),
@@ -182,10 +183,10 @@ impl NewConnectionForm {
         self.errors.password = None;
         self.errors.key_path = match self.auth {
             AuthMethod::PrivateKey => {
-                let p = self.key_path.text.trim();
+                let p = crate::store::expand_tilde(&self.key_path.text);
                 if p.is_empty() {
                     Some("私钥路径不能为空".to_string())
-                } else if !Path::new(p).is_file() {
+                } else if !Path::new(&p).is_file() {
                     Some("私钥文件不存在".to_string())
                 } else {
                     None
@@ -228,8 +229,8 @@ impl NewConnectionForm {
         let auth = match self.auth {
             AuthMethod::Password => SshAuth::Password(self.password.text.clone()),
             AuthMethod::PrivateKey => {
-                let path = self.key_path.text.trim();
-                if !Path::new(path).is_file() {
+                let path = crate::store::expand_tilde(&self.key_path.text);
+                if path.is_empty() || !Path::new(&path).is_file() {
                     return None;
                 }
                 SshAuth::KeyFile {
@@ -358,6 +359,7 @@ impl NewConnectionForm {
             accept_unknown_host: self.accept_unknown_host,
             startup_command: self.startup_command.text.trim().to_string(),
             last_used: 0,
+            persist_secrets: self.save_to_keychain,
         })
     }
 }

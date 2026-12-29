@@ -78,6 +78,8 @@ pub struct AppState {
     pub waker_slot: Arc<Mutex<Option<Waker>>>,
     /// Encoded session snapshot last written to disk (change-detection cache).
     last_session_sig: String,
+    /// Last settings snapshot persisted (change-detection cache for crash-safe settings).
+    settings_persist_sig: String,
 }
 
 impl Default for AppState {
@@ -101,6 +103,11 @@ impl AppState {
             }
             None => (Vec::new(), Vec::new(), 1, 1),
         };
+        let sftp_state = SftpState {
+            download_dir: settings.download_dir.clone(),
+            download_dir_edit: TextEdit::new(&settings.download_dir),
+            ..SftpState::default()
+        };
         let mut main = MainState {
             hosts,
             folders,
@@ -109,7 +116,7 @@ impl AppState {
             quick_connect_edit: TextEdit::new(""),
             tabs: Vec::new(),
             active_tab: None,
-            sftp: SftpState::default(),
+            sftp: sftp_state,
             transfers: Vec::new(),
             theme: settings.theme,
             density: settings.density,
@@ -119,6 +126,7 @@ impl AppState {
             drag_target: None,
         };
         Self::sync_main_appearance_from(&settings, &mut main);
+        let settings_sig = settings.serialized();
         let mut state = Self {
             main,
             settings,
@@ -145,6 +153,7 @@ impl AppState {
             search_tab: None,
             local_shells: crate::local_shell::LocalShell::discover_shells(),
             last_session_sig: String::new(),
+            settings_persist_sig: settings_sig,
         };
         if state.settings.restore_session {
             state.restore_session_from_disk();
@@ -319,9 +328,24 @@ impl AppState {
         hosts: &[HostEntry],
         q: &Option<String>,
     ) -> bool {
+        let mut seen = Vec::new();
+        Self::folder_matches_filter_inner(folder_id, folders, hosts, q, &mut seen)
+    }
+
+    fn folder_matches_filter_inner(
+        folder_id: HostId,
+        folders: &[FolderEntry],
+        hosts: &[HostEntry],
+        q: &Option<String>,
+        seen: &mut Vec<HostId>,
+    ) -> bool {
         let Some(q_str) = q else {
             return true;
         };
+        if seen.contains(&folder_id) {
+            return false;
+        }
+        seen.push(folder_id);
         // Any direct host matches?
         if Self::hosts_in_folder(hosts, Some(folder_id))
             .iter()
@@ -334,9 +358,11 @@ impl AppState {
             return true;
         }
         // Any sub-folder matches recursively?
-        Self::sub_folders(folders, Some(folder_id))
+        let matched = Self::sub_folders(folders, Some(folder_id))
             .iter()
-            .any(|f| Self::folder_matches_filter(f.id, folders, hosts, q))
+            .any(|f| Self::folder_matches_filter_inner(f.id, folders, hosts, q, seen));
+        seen.pop();
+        matched
     }
 
     fn append_folder_children(
@@ -348,6 +374,9 @@ impl AppState {
         sort_by_recent: bool,
         entries: &mut Vec<(SidebarTreeNode, usize)>,
     ) {
+        if depth > folders.len() + 1 {
+            return;
+        }
         for sub in Self::sub_folders(folders, Some(folder_id)) {
             let children_match = q
                 .as_ref()
@@ -555,6 +584,8 @@ impl AppState {
             tab.zmodem_speed.clear();
             tab.zmodem_notice = None;
             tab.zm_cfg_sent = None;
+            tab.zm_cfg_sent_right = None;
+            tab.zm_pane_right = false;
             tab.sel_all = false;
             tab.search_query = None;
             tab.search_matches.clear();
@@ -679,11 +710,23 @@ impl AppState {
         self.settings.font_family_edit = TextEdit::new(self.settings.font_family.clone());
         self.settings.encoding_edit = TextEdit::new(self.settings.encoding.clone());
         self.settings.ssh_config_path_edit = TextEdit::new(self.settings.ssh_config_path.clone());
+        self.settings.download_dir = self.main.sftp.download_dir.clone();
+        self.main.sftp.download_dir_edit = TextEdit::new(&self.main.sftp.download_dir);
     }
 
     pub fn close_active_tab(&mut self) {
         if let Some(id) = self.main.active_tab {
             self.close_tab(id);
+        }
+    }
+
+    /// Disconnects the active tab's SSH session(s) without closing the tab.
+    pub fn disconnect_active_tab(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            tab.term.disconnect();
+            if let Some(right) = &tab.term_right {
+                right.disconnect();
+            }
         }
     }
 
@@ -710,8 +753,16 @@ impl AppState {
         }
         for host in &mut self.main.hosts {
             if host.open_tab == Some(id) {
-                host.open_tab = None;
-                host.status = HostStatus::Disconnected;
+                let replacement = self
+                    .main
+                    .tabs
+                    .iter()
+                    .find(|t| t.host_id == Some(host.id))
+                    .map(|t| t.id);
+                host.open_tab = replacement;
+                if replacement.is_none() {
+                    host.status = HostStatus::Disconnected;
+                }
             }
         }
         if self.main.active_tab == Some(id) {
@@ -746,10 +797,29 @@ impl AppState {
         }
     }
 
+    /// Returns host entries safe to persist/export: secrets are kept only for hosts whose
+    /// `persist_secrets` flag is set (in-memory runtime credentials are never mutated).
+    fn hosts_for_storage(hosts: &[HostEntry]) -> Vec<HostEntry> {
+        hosts
+            .iter()
+            .map(|h| {
+                let mut copy = h.clone();
+                if !h.persist_secrets {
+                    copy.password.clear();
+                    copy.key_passphrase.clear();
+                    if let Some(jump) = copy.jump.as_mut() {
+                        jump.password.clear();
+                    }
+                }
+                copy
+            })
+            .collect()
+    }
+
     /// Writes hosts, folders and id counters to the workspace file.
     pub fn persist_workspace(&self) -> Result<(), String> {
         let data = crate::store::WorkspaceData {
-            hosts: self.main.hosts.clone(),
+            hosts: Self::hosts_for_storage(&self.main.hosts),
             folders: self.main.folders.clone(),
             next_host_id: self.next_host_id,
             next_folder_id: self.main.next_folder_id,
@@ -888,11 +958,18 @@ impl AppState {
         true
     }
 
-    /// Remove a host from the sidebar (and close its tab if open).
+    /// Remove a host from the sidebar (and close all tabs opened for it).
     pub fn delete_host(&mut self, host_id: HostId) {
         if let Some(pos) = self.main.hosts.iter().position(|h| h.id == host_id) {
-            let host = self.main.hosts.remove(pos);
-            if let Some(tab_id) = host.open_tab {
+            self.main.hosts.remove(pos);
+            let tab_ids: Vec<TabId> = self
+                .main
+                .tabs
+                .iter()
+                .filter(|t| t.host_id == Some(host_id))
+                .map(|t| t.id)
+                .collect();
+            for tab_id in tab_ids {
                 self.close_tab(tab_id);
             }
             if self.main.selected_host == Some(host_id) {
@@ -942,6 +1019,9 @@ impl AppState {
         folders: &[FolderEntry],
         out: &mut Vec<HostId>,
     ) {
+        if out.contains(&folder_id) {
+            return;
+        }
         out.push(folder_id);
         for f in Self::sub_folders(folders, Some(folder_id)) {
             Self::collect_folder_descendants(f.id, folders, out);
@@ -1111,7 +1191,6 @@ impl AppState {
             term_right: None,
             conn_right: None,
             sftp: TabSftpState::default(),
-            sftp_enabled: self.main.sftp.open,
             split: false,
             focus_right: false,
             cols,
@@ -1121,6 +1200,8 @@ impl AppState {
             zmodem_speed: String::new(),
             zmodem_notice: None,
             zm_cfg_sent: None,
+            zm_cfg_sent_right: None,
+            zm_pane_right: false,
             target_label,
             username_host,
             source_target,
@@ -1169,7 +1250,6 @@ impl AppState {
             term_right: None,
             conn_right: None,
             sftp: TabSftpState::default(),
-            sftp_enabled: self.main.sftp.open,
             split: false,
             focus_right: false,
             cols,
@@ -1179,6 +1259,8 @@ impl AppState {
             zmodem_speed: String::new(),
             zmodem_notice: None,
             zm_cfg_sent: None,
+            zm_cfg_sent_right: None,
+            zm_pane_right: false,
             target_label: target_label.to_string(),
             username_host,
             source_target: None,
@@ -1230,7 +1312,6 @@ impl AppState {
             term_right: None,
             conn_right: None,
             sftp: TabSftpState::default(),
-            sftp_enabled: false,
             split: false,
             focus_right: false,
             cols,
@@ -1240,6 +1321,8 @@ impl AppState {
             zmodem_speed: String::new(),
             zmodem_notice: None,
             zm_cfg_sent: None,
+            zm_cfg_sent_right: None,
+            zm_pane_right: false,
             target_label: "本地终端".to_string(),
             username_host,
             source_target: None,
@@ -1320,7 +1403,6 @@ impl AppState {
                 term_right: None,
                 conn_right: None,
                 sftp: TabSftpState::default(),
-                sftp_enabled: self.main.sftp.open,
                 split: false,
                 focus_right: false,
                 cols,
@@ -1330,6 +1412,8 @@ impl AppState {
                 zmodem_speed: String::new(),
                 zmodem_notice: None,
                 zm_cfg_sent: None,
+                zm_cfg_sent_right: None,
+                zm_pane_right: false,
                 target_label: label,
                 username_host: user_host,
                 source_target: self.main.tabs[idx].source_target.clone(),
@@ -1384,6 +1468,8 @@ impl AppState {
             self.main.tabs[tab_idx].focus_right = false;
             self.main.tabs[tab_idx].term_right = None;
             self.main.tabs[tab_idx].conn_right = None;
+            self.main.tabs[tab_idx].zm_cfg_sent_right = None;
+            self.main.tabs[tab_idx].zm_pane_right = false;
             self.main.tabs[tab_idx].cols = cols;
             self.main.tabs[tab_idx].lines = lines;
             self.main.tabs[tab_idx].term.resize(cols, lines);
@@ -1413,6 +1499,7 @@ impl AppState {
             apply_term_style(&mut right_term, &self.settings, &palette);
             self.main.tabs[tab_idx].term_right = Some(right_term);
             self.main.tabs[tab_idx].conn_right = Some(ConnectionStatus::Connecting);
+            self.main.tabs[tab_idx].zm_cfg_sent_right = None;
             self.main.tabs[tab_idx].split = true;
             self.main.tabs[tab_idx].pending_split = false;
             self.main.tabs[tab_idx].focus_right = false;
@@ -1801,7 +1888,6 @@ impl AppState {
 
     pub fn save_new_connection(&mut self, connect: bool) -> bool {
         let editing = self.new_conn.as_ref().and_then(|f| f.editing);
-        let save_to_keychain = self.new_conn.as_ref().is_some_and(|f| f.save_to_keychain);
         let Some(host) = self.validate_and_build_host() else {
             return false;
         };
@@ -1833,40 +1919,12 @@ impl AppState {
             form.mark_saved();
         }
         self.new_conn = None;
-        // Connect using the in-memory credentials while they are still available,
-        // then strip secrets before persisting when the checkbox is unchecked.
+        // In-memory credentials stay available for the current session; `persist_workspace`
+        // redacts them for hosts with `persist_secrets == false` on every write/export.
         if connect {
             self.connect_host(host_id);
         }
-        // Strip secrets from the persisted copy, then restore them in memory for the
-        // current session so the user does not have to retype them immediately.
-        let in_memory_secrets = if !save_to_keychain
-            && let Some(host) = self.main.hosts.iter_mut().find(|h| h.id == host_id)
-        {
-            let secrets = (
-                host.password.clone(),
-                host.key_passphrase.clone(),
-                host.jump.as_ref().map(|j| j.password.clone()),
-            );
-            host.password.clear();
-            host.key_passphrase.clear();
-            if let Some(jump) = host.jump.as_mut() {
-                jump.password.clear();
-            }
-            Some(secrets)
-        } else {
-            None
-        };
         self.persist_workspace_quiet();
-        if let Some((pw, passphrase, jump_pw)) = in_memory_secrets
-            && let Some(host) = self.main.hosts.iter_mut().find(|h| h.id == host_id)
-        {
-            host.password = pw;
-            host.key_passphrase = passphrase;
-            if let Some((jump, jpw)) = host.jump.as_mut().zip(jump_pw) {
-                jump.password = jpw;
-            }
-        }
         true
     }
 
@@ -1901,6 +1959,8 @@ impl AppState {
                 auth,
                 key_path,
                 jump,
+                keepalive: self.settings.keepalive,
+                accept_unknown_host: !self.settings.strict_host_key,
                 ..HostEntry::default()
             });
             added += 1;
@@ -1929,7 +1989,7 @@ impl AppState {
     /// are included only when `settings.export_include_secrets` is enabled.
     pub fn export_workspace_file(&self) -> Result<std::path::PathBuf, String> {
         let data = crate::store::WorkspaceData {
-            hosts: self.main.hosts.clone(),
+            hosts: Self::hosts_for_storage(&self.main.hosts),
             folders: self.main.folders.clone(),
             next_host_id: self.next_host_id,
             next_folder_id: self.main.next_folder_id,
@@ -1983,6 +2043,7 @@ impl AppState {
         if let Some(session) = &tab.term.session {
             tab.sftp.loading = true;
             tab.sftp.error = None;
+            tab.sftp.pending_list_path = Some(path.clone());
             session.sftp_list(path);
         }
     }
@@ -2079,6 +2140,17 @@ impl AppState {
         self.sftp_upload_local(std::path::PathBuf::from(text));
     }
 
+    fn effective_download_dir(&self) -> String {
+        let dir = self.main.sftp.download_dir.trim();
+        if dir.is_empty() {
+            crate::store::default_download_dir()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            dir.to_string()
+        }
+    }
+
     pub fn sftp_upload_local(&mut self, local: std::path::PathBuf) {
         let Some(tab_id) = self.main.active_tab else {
             return;
@@ -2093,6 +2165,10 @@ impl AppState {
         let Some(name) = local.file_name().map(|s| s.to_string_lossy().to_string()) else {
             return;
         };
+        if !valid_sftp_name(&name) {
+            self.set_sftp_error(tab_id, "本地文件名包含 SFTP 不支持的字符");
+            return;
+        }
         let Some((cwd, files, session_ready)) =
             self.main.tabs.iter().find(|t| t.id == tab_id).map(|t| {
                 (
@@ -2148,6 +2224,7 @@ impl AppState {
         let Some(tab_id) = self.main.active_tab else {
             return;
         };
+        let download_dir = self.effective_download_dir();
         let items: Vec<(String, std::path::PathBuf)> = {
             let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id) else {
                 return;
@@ -2160,7 +2237,7 @@ impl AppState {
                 .map(|f| {
                     (
                         f.name.clone(),
-                        std::path::PathBuf::from(&self.main.sftp.download_dir).join(&f.name),
+                        std::path::PathBuf::from(&download_dir).join(&f.name),
                     )
                 })
                 .collect()
@@ -2227,6 +2304,10 @@ impl AppState {
     }
 
     fn enqueue_download_raw(&mut self, tab_id: TabId, name: String, local: std::path::PathBuf) {
+        if !valid_sftp_name(&name) {
+            self.set_sftp_error(tab_id, "远程文件名包含非法字符");
+            return;
+        }
         let Some(cwd) = self
             .main
             .tabs
@@ -2320,6 +2401,7 @@ impl AppState {
                 return;
             }
         };
+        let download_dir = self.effective_download_dir();
         let running = self
             .main
             .transfers
@@ -2355,7 +2437,7 @@ impl AppState {
                     id,
                     remote: item.remote.clone(),
                     local: item.local.clone(),
-                    download_root: std::path::PathBuf::from(&self.main.sftp.download_dir),
+                    download_root: std::path::PathBuf::from(&download_dir),
                 }
             };
             match tx.send(cmd) {
@@ -2411,6 +2493,10 @@ impl AppState {
     }
 
     pub fn sftp_mkdir_in(&mut self, tab_id: TabId, name: &str) {
+        if !valid_sftp_name(name) {
+            self.set_sftp_error(tab_id, "名称包含非法字符");
+            return;
+        }
         let ctx = self
             .main
             .tabs
@@ -2448,6 +2534,10 @@ impl AppState {
     }
 
     pub fn sftp_rename_in(&mut self, tab_id: TabId, from: &str, to: &str) {
+        if !valid_sftp_name(to) {
+            self.set_sftp_error(tab_id, "新名称包含非法字符");
+            return;
+        }
         let ctx = self
             .main
             .tabs
@@ -2529,8 +2619,12 @@ impl AppState {
                 self.sftp_remove_items(tab_id, &items);
             }
             ConfirmAction::OverwriteDownloads { tab_id, items } => {
-                for (name, local) in items {
-                    self.enqueue_download_raw(tab_id, name, local);
+                if self.sftp_tab_zmodem_busy(tab_id) {
+                    self.set_sftp_error(tab_id, "ZMODEM 传输进行中，无法开始 SFTP 下载");
+                } else {
+                    for (name, local) in items {
+                        self.enqueue_download_raw(tab_id, name, local);
+                    }
                 }
             }
             ConfirmAction::OverwriteUpload {
@@ -2603,7 +2697,8 @@ impl AppState {
             if tab.zmodem.is_busy() && !matches!(tab.zmodem, ZmodemState::Offering) {
                 return false;
             }
-            if let Some(session) = &tab.term.session {
+            let right = tab.zm_pane_right;
+            if let Some(session) = tab.session_for_pane(right) {
                 session.zmodem_send_file(path);
                 return true;
             }
@@ -2624,7 +2719,8 @@ impl AppState {
 
     pub fn zmodem_cancel(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
-            if let Some(session) = &tab.term.session {
+            let right = tab.zm_pane_right;
+            if let Some(session) = tab.session_for_pane(right) {
                 session.zmodem_cancel();
             }
             if matches!(tab.zmodem, ZmodemState::Error(_)) {
@@ -2644,7 +2740,17 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     fn apply_zm_event(&mut self, tab_id: TabId, ev: ZmTransportEvent) -> bool {
+        self.apply_zm_event_for(tab_id, false, ev)
+    }
+
+    fn apply_zm_event_for(
+        &mut self,
+        tab_id: TabId,
+        from_right: bool,
+        ev: ZmTransportEvent,
+    ) -> bool {
         let sftp_busy = self.sftp_running_on_tab(tab_id);
         if sftp_busy
             && matches!(
@@ -2654,7 +2760,7 @@ impl AppState {
         {
             // Mutual exclusion: refuse to run ZMODEM alongside SFTP on the same tab.
             if let Some(tab) = self.main.tabs.iter().find(|t| t.id == tab_id)
-                && let Some(session) = &tab.term.session
+                && let Some(session) = tab.session_for_pane(from_right)
             {
                 session.zmodem_cancel();
             }
@@ -2671,6 +2777,7 @@ impl AppState {
         };
         match ev {
             ZmTransportEvent::Detected { kind } => {
+                tab.zm_pane_right = from_right;
                 tab.zmodem = ZmodemState::Offering;
                 tab.zmodem_speed.clear();
                 tab.zmodem_notice = None;
@@ -2759,7 +2866,12 @@ impl AppState {
             }
             SftpEvent::List { path, entries } => {
                 if let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    // Ignore responses for directories the user has already navigated away from.
+                    if tab.sftp.pending_list_path.as_deref() != Some(path.as_str()) {
+                        return false;
+                    }
                     tab.sftp.cwd = path;
+                    tab.sftp.pending_list_path = None;
                     tab.sftp.files = entries
                         .into_iter()
                         .map(|e| FileEntry {
@@ -2842,6 +2954,9 @@ impl AppState {
                     && let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == tab_id)
                 {
                     tab.sftp.loading = false;
+                    if context == "list" {
+                        tab.sftp.pending_list_path = None;
+                    }
                     tab.sftp.error = Some(error.clone());
                 }
                 self.toasts.push(
@@ -2870,6 +2985,7 @@ impl AppState {
                             tab.sftp.cwd.clone()
                         };
                         tab.sftp.loading = true;
+                        tab.sftp.pending_list_path = Some(path.clone());
                         Some((session.sftp_tx.clone(), path))
                     });
                 if let Some((tx, path)) = target {
@@ -2901,12 +3017,22 @@ impl AppState {
     pub fn pump(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.now = now;
         let mut changed = false;
+        // Persist settings whenever they change (even if the window closes while the
+        // settings modal is still open).
+        let settings_sig = self.settings.serialized();
+        if settings_sig != self.settings_persist_sig && self.settings.persist().is_ok() {
+            self.settings_persist_sig = settings_sig;
+        }
         // Global search overlay belongs to one tab; reset it when the active tab changes.
         if self.search_open {
             if self.search_tab != self.main.active_tab {
+                if let Some(old_tab) = self.search_tab
+                    && let Some(tab) = self.main.tabs.iter_mut().find(|t| t.id == old_tab)
+                {
+                    tab.clear_search();
+                }
                 self.search_open = false;
                 self.search_edit = TextEdit::new("");
-                self.clear_active_search();
                 self.search_tab = None;
                 changed = true;
             }
@@ -2930,25 +3056,21 @@ impl AppState {
             self.sync_appearance();
             changed = true;
         }
-        let host_map: Vec<(TabId, HostId)> = self
-            .main
-            .hosts
-            .iter()
-            .filter_map(|h| h.open_tab.map(|tid| (tid, h.id)))
-            .collect();
         let mut host_status_updates: Vec<(HostId, HostStatus)> = Vec::new();
         let mut sftp_events: Vec<(TabId, SftpEvent)> = Vec::new();
-        let mut zm_events: Vec<(TabId, ZmTransportEvent)> = Vec::new();
+        let mut zm_events: Vec<(TabId, bool, ZmTransportEvent)> = Vec::new();
         for tab in &mut self.main.tabs {
             let mut pane_output = false;
+            let mut left_output = false;
             let mut conn = tab.conn.clone();
             if tab.term.pump(&mut conn) {
                 changed = true;
                 pane_output = true;
+                left_output = true;
             }
             // Scan terminal output for trigger matches only when new output arrived
             // and at least one trigger is configured (avoids per-poll whole-screen joins).
-            if pane_output && !tab.triggers.is_empty() && !tab.term.text_lines.is_empty() {
+            if left_output && !tab.triggers.is_empty() && !tab.term.text_lines.is_empty() {
                 let text = tab.term.text_lines.join("\n");
                 let trigger_result = tab.triggers.scan(&text);
                 if !trigger_result.send_input.is_empty() {
@@ -2967,7 +3089,7 @@ impl AppState {
                 sftp_events.push((tab.id, ev));
             }
             for ev in tab.term.drain_zm() {
-                zm_events.push((tab.id, ev));
+                zm_events.push((tab.id, false, ev));
             }
             // Pump right pane if split
             if let Some(right) = &mut tab.term_right {
@@ -2979,11 +3101,10 @@ impl AppState {
                     changed = true;
                     pane_output = true;
                 }
-                for ev in right.drain_sftp() {
-                    sftp_events.push((tab.id, ev));
-                }
+                // The split right pane is not an SFTP pane; ignore its subsystem events.
+                let _ = right.drain_sftp();
                 for ev in right.drain_zm() {
-                    zm_events.push((tab.id, ev));
+                    zm_events.push((tab.id, true, ev));
                 }
                 if right_conn
                     != tab
@@ -3088,7 +3209,7 @@ impl AppState {
             if pane_output {
                 tab.refresh_search_after_output();
             }
-            if let Some((_, hid)) = host_map.iter().find(|(tid, _)| *tid == tab.id) {
+            if let Some(hid) = tab.host_id {
                 let new_status = match tab.conn {
                     ConnectionStatus::Connected => HostStatus::Connected,
                     ConnectionStatus::Connecting => HostStatus::Connecting,
@@ -3096,21 +3217,40 @@ impl AppState {
                         HostStatus::Disconnected
                     }
                 };
-                host_status_updates.push((*hid, new_status));
+                host_status_updates.push((hid, new_status));
             }
         }
-        for (hid, new_status) in host_status_updates {
+        // Aggregate all tabs of a host (multiple tabs can share one host id).
+        let mut merged_status: std::collections::HashMap<HostId, HostStatus> =
+            std::collections::HashMap::new();
+        let priority = |s: HostStatus| match s {
+            HostStatus::Connected => 3,
+            HostStatus::Connecting => 2,
+            HostStatus::Disconnected => 1,
+        };
+        for (hid, status) in host_status_updates {
+            merged_status
+                .entry(hid)
+                .and_modify(|cur| {
+                    if priority(status) > priority(*cur) {
+                        *cur = status;
+                    }
+                })
+                .or_insert(status);
+        }
+        for (hid, new_status) in merged_status {
             if let Some(h) = self.main.hosts.iter_mut().find(|h| h.id == hid)
                 && h.status != new_status
             {
                 h.status = new_status;
+                changed = true;
             }
         }
         for (tab_id, ev) in sftp_events {
             changed |= self.apply_sftp_event(tab_id, ev, tx);
         }
-        for (tab_id, ev) in zm_events {
-            changed |= self.apply_zm_event(tab_id, ev);
+        for (tab_id, from_right, ev) in zm_events {
+            changed |= self.apply_zm_event_for(tab_id, from_right, ev);
         }
         // Sync per-tab sniffer policy: disabled while SFTP is transferring on that tab, and when
         // the user turned ZMODEM auto-sniffing off in Settings.
@@ -3121,15 +3261,23 @@ impl AppState {
             .filter(|t| matches!(t.status, TransferStatus::Running | TransferStatus::Queued))
             .map(|t| t.tab_id)
             .collect();
+        let download_dir = self.effective_download_dir();
         for tab in &mut self.main.tabs {
             let want_enabled = self.settings.zmodem_enabled && !busy_tab_ids.contains(&tab.id);
-            let want_dir = self.main.sftp.download_dir.clone();
+            let want_dir = download_dir.clone();
             let desired = (want_enabled, want_dir.clone());
             if tab.zm_cfg_sent.as_ref() != Some(&desired)
                 && let Some(session) = &tab.term.session
             {
                 session.zmodem_config(want_enabled, std::path::PathBuf::from(&want_dir));
-                tab.zm_cfg_sent = Some(desired);
+                tab.zm_cfg_sent = Some(desired.clone());
+            }
+            if let Some(right) = &tab.term_right
+                && tab.zm_cfg_sent_right.as_ref() != Some(&desired)
+                && let Some(session) = &right.session
+            {
+                session.zmodem_config(want_enabled, std::path::PathBuf::from(&want_dir));
+                tab.zm_cfg_sent_right = Some(desired);
             }
         }
         // Lazily list the home directory once SFTP subsystem is ready and panel is open.
@@ -3146,6 +3294,7 @@ impl AppState {
             } else {
                 tab.sftp.cwd.clone()
             };
+            tab.sftp.pending_list_path = Some(path.clone());
             if let Some(session) = &tab.term.session {
                 session.sftp_list(path);
             }
@@ -3462,6 +3611,9 @@ mod tests {
             f.host = TextEdit::new("192.0.2.9");
             f.username = TextEdit::new("ops");
             f.password = TextEdit::new("super-secret");
+            f.key_passphrase = TextEdit::new("pass-secret");
+            f.jump_spec = TextEdit::new("jump@192.0.2.10:22");
+            f.jump_password = TextEdit::new("jump-secret");
             f.save_to_keychain = false;
         }
         assert!(s.save_new_connection(false));
@@ -3471,7 +3623,13 @@ mod tests {
             .iter()
             .find(|h| h.name == "secret-host")
             .unwrap();
+        let hid = h.id;
         assert_eq!(h.password, "super-secret", "in-memory credential is usable");
+        assert_eq!(
+            h.jump.as_ref().unwrap().password,
+            "jump-secret",
+            "in-memory jump credential is usable"
+        );
         let reloaded = AppState::new();
         let h2 = reloaded
             .main
@@ -3483,8 +3641,28 @@ mod tests {
             h2.password.is_empty(),
             "unchecked checkbox must not persist password"
         );
+        assert!(h2.jump.as_ref().unwrap().password.is_empty());
         let raw = std::fs::read_to_string(crate::store::workspace_path()).unwrap();
         assert!(!raw.contains("super-secret"));
+        // Any later workspace mutation must keep redacting the in-memory secrets.
+        s.toggle_folder(1000);
+        s.move_host_to_folder(hid, Some(1000));
+        let raw_after = std::fs::read_to_string(crate::store::workspace_path()).unwrap();
+        assert!(
+            !raw_after.contains("super-secret")
+                && !raw_after.contains("pass-secret")
+                && !raw_after.contains("jump-secret"),
+            "later persists must still redact secrets: {raw_after}"
+        );
+        assert_eq!(
+            s.main.hosts.iter().find(|x| x.id == hid).unwrap().password,
+            "super-secret",
+            "redaction must never mutate the runtime copy"
+        );
+        // Export with include_secrets=true must also respect the per-host opt-out.
+        s.settings.export_include_secrets = true;
+        let export = std::fs::read_to_string(s.export_workspace_file().unwrap()).unwrap();
+        assert!(!export.contains("super-secret") && !export.contains("jump-secret"));
     }
 
     #[test]
@@ -3532,6 +3710,8 @@ mod tests {
     #[test]
     fn import_ssh_config_dedupes_and_persists() {
         let mut s = fresh_state("import");
+        s.settings.strict_host_key = true;
+        s.settings.keepalive = false;
         let text = "Host alpha\n  HostName 192.0.2.1\n  User u\n  Port 2200\n  IdentityFile /k\n\
                     Host beta\n  HostName 192.0.2.2\n  ProxyJump jump@192.0.2.3:2222\n\
                     Host *\n  User ignored\n";
@@ -3542,6 +3722,11 @@ mod tests {
         assert_eq!(alpha.username, "u");
         assert_eq!(alpha.auth, AuthMethod::PrivateKey);
         assert_eq!(alpha.key_path, "/k");
+        assert!(
+            !alpha.accept_unknown_host,
+            "imported hosts must follow the strict host-key setting"
+        );
+        assert!(!alpha.keepalive);
         let beta = s.main.hosts.iter().find(|h| h.name == "beta").unwrap();
         assert_eq!(beta.auth, AuthMethod::Agent);
         let jump = beta.jump.as_ref().expect("proxy jump imported");
@@ -3579,7 +3764,6 @@ mod tests {
             term_right: Some(offline_term(b"right text\r\n")),
             conn_right: None,
             sftp: TabSftpState::default(),
-            sftp_enabled: false,
             split: true,
             focus_right: false,
             cols: 80,
@@ -3589,6 +3773,8 @@ mod tests {
             zmodem_speed: String::new(),
             zmodem_notice: None,
             zm_cfg_sent: None,
+            zm_cfg_sent_right: None,
+            zm_pane_right: false,
             target_label: "test".into(),
             username_host: "test".into(),
             source_target: None,
@@ -4012,12 +4198,20 @@ mod tests {
         s.settings.overwrite_policy = OverwritePolicy::Skip;
         s.settings.ssh_config_path = "~/custom_ssh_config".into();
         s.settings.export_include_secrets = true;
-        s.settings.persist().unwrap();
+        s.settings.download_dir = "/tmp/zzzterm-downloads".into();
+        let mut tx = Tx::default();
+        s.pump(0.0, &mut tx);
         let loaded = SettingsState::load();
         assert!(loaded.sort_by_recent);
         assert_eq!(loaded.overwrite_policy, OverwritePolicy::Skip);
         assert_eq!(loaded.ssh_config_path, "~/custom_ssh_config");
         assert!(loaded.export_include_secrets);
+        assert_eq!(
+            loaded.download_dir, "/tmp/zzzterm-downloads",
+            "settings changes must persist on the next pump without closing the modal"
+        );
+        let reloaded = AppState::new();
+        assert_eq!(reloaded.main.sftp.download_dir, "/tmp/zzzterm-downloads");
     }
 
     #[test]
@@ -4038,5 +4232,228 @@ mod tests {
         assert!(text.contains("custombox"));
         assert!(!text.contains("s3cret"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_highlights_survive_new_output_when_hits_are_unchanged() {
+        let mut s = fresh_state("search-highlight");
+        s.open_offline_tab("t", "test", b"foo\r\n");
+        s.search_active("foo".into());
+        assert!(s.active_tab().unwrap().term.vt.has_search_highlights());
+        // Output arrives on the same line: hits are identical but feed cleared highlights.
+        s.active_tab_mut().unwrap().term.feed(b"x");
+        assert!(!s.active_tab().unwrap().term.vt.has_search_highlights());
+        s.active_tab_mut().unwrap().refresh_search_after_output();
+        assert!(
+            s.active_tab().unwrap().term.vt.has_search_highlights(),
+            "refresh must re-apply highlights even when matches did not change"
+        );
+    }
+
+    #[test]
+    fn switching_tabs_closes_search_on_the_old_tab() {
+        let mut s = fresh_state("search-tab-switch");
+        let t1 = s.open_offline_tab("a", "test", b"foo\r\n");
+        let t2 = s.open_offline_tab("b", "test", b"bar\r\n");
+        s.select_tab(t1);
+        s.search_tab = Some(t1);
+        s.search_open = true;
+        s.search_active("foo".into());
+        assert!(
+            s.main
+                .tabs
+                .iter()
+                .find(|t| t.id == t1)
+                .unwrap()
+                .search_query
+                .is_some()
+        );
+        s.select_tab(t2);
+        let mut tx = Tx::default();
+        s.pump(0.0, &mut tx);
+        assert!(!s.search_open);
+        let old = s.main.tabs.iter().find(|t| t.id == t1).unwrap();
+        assert!(
+            old.search_query.is_none() && old.search_matches.is_empty(),
+            "old tab search state must be cleared when switching tabs"
+        );
+    }
+
+    #[test]
+    fn stale_sftp_list_response_does_not_overwrite_current_directory() {
+        let mut s = fresh_state("sftp-list-race");
+        let (id, mut sftp_rx) = sftp_test_tab(&mut s, "race");
+        s.main.active_tab = Some(id);
+        s.sftp_request_list("/a".into());
+        s.sftp_request_list("/b".into());
+        assert_eq!(s.main.tabs[0].sftp.pending_list_path.as_deref(), Some("/b"));
+        while sftp_rx.try_recv().is_ok() {}
+        let mut tx = Tx::default();
+        let entry = crate::transport::SftpEntry {
+            name: "x".into(),
+            is_dir: false,
+            size: Some(1),
+            mtime: None,
+        };
+        assert!(!s.apply_sftp_event(
+            id,
+            SftpEvent::List {
+                path: "/a".into(),
+                entries: vec![entry.clone()],
+            },
+            &mut tx
+        ));
+        assert_eq!(s.main.tabs[0].sftp.cwd, "/remote", "stale list ignored");
+        assert!(s.apply_sftp_event(
+            id,
+            SftpEvent::List {
+                path: "/b".into(),
+                entries: vec![entry],
+            },
+            &mut tx
+        ));
+        assert_eq!(s.main.tabs[0].sftp.cwd, "/b");
+        assert!(s.main.tabs[0].sftp.pending_list_path.is_none());
+    }
+
+    #[test]
+    fn confirming_overwrite_download_is_blocked_while_zmodem_is_active() {
+        let mut s = fresh_state("overwrite-zmodem");
+        let (id, _sftp_rx) = sftp_test_tab(&mut s, "busy");
+        s.main.active_tab = Some(id);
+        s.main.tabs[0].zmodem = ZmodemState::Offering;
+        s.confirm = Some(ConfirmDialog {
+            title: "覆盖".into(),
+            message: "m".into(),
+            confirm_label: "覆盖".into(),
+            action: ConfirmAction::OverwriteDownloads {
+                tab_id: id,
+                items: vec![("a.txt".into(), std::path::PathBuf::from("/tmp/zzz-a.txt"))],
+            },
+        });
+        assert!(s.accept_confirm());
+        assert!(s.main.transfers.is_empty());
+        assert!(
+            s.main.tabs[0]
+                .sftp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("ZMODEM")
+        );
+    }
+
+    #[test]
+    fn multiple_tabs_for_one_host_close_and_delete_together() {
+        let mut s = fresh_state("multi-host-tabs");
+        let hid = s.main.hosts[0].id;
+        let t1 = s.open_offline_tab("one", "test", b"");
+        let t2 = s.open_offline_tab("two", "test", b"");
+        for tab in &mut s.main.tabs {
+            if tab.id == t1 || tab.id == t2 {
+                tab.host_id = Some(hid);
+            }
+            if tab.id == t2 {
+                tab.conn = ConnectionStatus::Connected;
+            }
+        }
+        s.main.hosts[0].open_tab = Some(t1);
+        let mut tx = Tx::default();
+        s.pump(0.0, &mut tx);
+        assert_eq!(s.main.hosts[0].status, HostStatus::Connected);
+        s.close_tab(t1);
+        assert_eq!(
+            s.main.hosts[0].open_tab,
+            Some(t2),
+            "closing one tab must repoint open_tab to the remaining tab"
+        );
+        s.delete_host(hid);
+        assert!(!s.main.tabs.iter().any(|t| t.host_id == Some(hid)));
+    }
+
+    #[test]
+    fn disconnect_active_tab_sends_disconnect_without_closing_tab() {
+        let mut s = fresh_state("disconnect-tab");
+        let id = s.open_offline_tab("d", "test", b"");
+        let (handle, mut cmd_rx, _sftp_rx) = crate::transport::test_session_handle();
+        s.main
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .term
+            .session = Some(handle);
+        s.main.active_tab = Some(id);
+        s.disconnect_active_tab();
+        assert!(
+            matches!(
+                cmd_rx.try_recv(),
+                Ok(crate::transport::TransportCommand::Disconnect)
+            ),
+            "disconnect command should be sent to the active session"
+        );
+        assert!(s.main.tabs.iter().any(|t| t.id == id));
+    }
+
+    #[test]
+    fn split_pane_zmodem_events_route_to_the_right_session_and_receive_config() {
+        let mut s = fresh_state("split-zmodem");
+        let id = s.open_offline_tab("split", "test", b"");
+        let (left_handle, mut left_cmd_rx, _sftp_l) = crate::transport::test_session_handle();
+        let (right_handle, mut right_cmd_rx, _sftp_r) = crate::transport::test_session_handle();
+        let tab = s.main.tabs.iter_mut().find(|t| t.id == id).unwrap();
+        tab.term.session = Some(left_handle);
+        let mut right = offline_term(b"right\r\n");
+        right.session = Some(right_handle);
+        tab.term_right = Some(right);
+        tab.split = true;
+        s.main.active_tab = Some(id);
+
+        let mut tx = Tx::default();
+        s.pump(0.0, &mut tx);
+        let right_got_config = std::iter::from_fn(|| right_cmd_rx.try_recv().ok())
+            .any(|cmd| matches!(cmd, crate::transport::TransportCommand::ZmodemConfig { .. }));
+        assert!(
+            right_got_config,
+            "split right pane must receive ZmodemConfig"
+        );
+
+        assert!(s.apply_zm_event_for(
+            id,
+            true,
+            ZmTransportEvent::Detected {
+                kind: ZmInitKind::ZrqInit
+            }
+        ));
+        assert!(s.main.tabs[0].zm_pane_right);
+        s.zmodem_cancel();
+        let right_cancel = std::iter::from_fn(|| right_cmd_rx.try_recv().ok())
+            .any(|cmd| matches!(cmd, crate::transport::TransportCommand::ZmodemCancel));
+        let left_cancel = std::iter::from_fn(|| left_cmd_rx.try_recv().ok())
+            .any(|cmd| matches!(cmd, crate::transport::TransportCommand::ZmodemCancel));
+        assert!(
+            right_cancel,
+            "cancel must go to the pane that owns the session"
+        );
+        assert!(!left_cancel);
+    }
+
+    #[test]
+    fn folder_cycles_from_live_state_delete_without_hanging() {
+        let mut s = fresh_state("folder-cycle-live");
+        s.main.folders.push(FolderEntry {
+            id: 2001,
+            name: "a".into(),
+            parent_id: Some(2002),
+            expanded: true,
+        });
+        s.main.folders.push(FolderEntry {
+            id: 2002,
+            name: "b".into(),
+            parent_id: Some(2001),
+            expanded: true,
+        });
+        s.delete_folder(2001);
+        assert!(!s.main.folders.iter().any(|f| f.id == 2001 || f.id == 2002));
     }
 }

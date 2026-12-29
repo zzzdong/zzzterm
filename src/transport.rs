@@ -140,6 +140,9 @@ pub enum TransportEvent {
     Output(Vec<u8>),
     Disconnected(String),
     Error(String),
+    /// Non-fatal session notice (e.g. a port-forward listener failure or startup command
+    /// error) that must not change the connection status shown to the user.
+    Notice(String),
     Zmodem(ZmTransportEvent),
     /// Host key check result from the SSH handshake. Emitted after a successful connection
     /// so the UI can show a fingerprint toast when a key was newly accepted or warn on mismatch.
@@ -303,8 +306,21 @@ pub fn test_session_handle() -> (
     UnboundedReceiver<TransportCommand>,
     UnboundedReceiver<SftpCommand>,
 ) {
+    let (handle, cmd_rx, sftp_rx, _event_tx) = test_session_handle_with_events();
+    (handle, cmd_rx, sftp_rx)
+}
+
+/// Like [`test_session_handle`], also returning the transport event sender so tests can
+/// inject `TransportEvent`s into a `TermHandle`.
+#[cfg(test)]
+pub fn test_session_handle_with_events() -> (
+    SshSessionHandle,
+    UnboundedReceiver<TransportCommand>,
+    UnboundedReceiver<SftpCommand>,
+    std::sync::mpsc::Sender<TransportEvent>,
+) {
     let parts = make_session_parts(Arc::new(Mutex::new(None)));
-    (parts.handle, parts.cmd_rx, parts.sftp_rx)
+    (parts.handle, parts.cmd_rx, parts.sftp_rx, parts.event_tx)
 }
 
 /// Opens a new SSH session channel (PTY + shell, plus its own SFTP channel loop) on an existing
@@ -444,10 +460,11 @@ impl client::Handler for SshClientHandler {
         };
         let fingerprint = key_fingerprint(&raw);
         let host_port = self.host_port.clone();
-        let (host, port) = match host_port.rsplit_once(':') {
+        let (raw_host, port) = match host_port.rsplit_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(22)),
             None => (host_port.as_str(), 22),
         };
+        let host = strip_host_brackets(raw_host);
 
         let result = self
             .known_hosts
@@ -593,6 +610,49 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
     Arc::new(config)
 }
 
+/// Removes surrounding `[`/`]` brackets from an IPv6 literal host.
+fn strip_host_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Formats `host:port` for socket APIs / authority strings, bracketing bare IPv6 literals.
+fn format_host_port(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.starts_with('[') {
+        format!("{host}:{port}")
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Builds the SOCKS5 CONNECT request bytes for `host:port`, using IP address ATYPs for
+/// IPv4/IPv6 literals and DOMAINNAME otherwise.
+fn socks5_connect_request(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    let bare = strip_host_brackets(host.trim());
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(v4) = bare.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = bare.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let bytes = bare.as_bytes();
+        if bytes.is_empty() || bytes.len() > 255 {
+            return Err("target hostname too long for SOCKS5".to_string());
+        }
+        req.push(0x03);
+        req.push(bytes.len() as u8);
+        req.extend_from_slice(bytes);
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    Ok(req)
+}
+
 async fn open_client(
     target: &SshTarget,
 ) -> Result<
@@ -602,7 +662,7 @@ async fn open_client(
     ),
     String,
 > {
-    let addr = format!("{}:{}", target.host, target.port);
+    let addr = format_host_port(&target.host, target.port);
     let check_result = target.host_key_result.clone();
     let handler = SshClientHandler {
         known_hosts: Some(Arc::new(KnownHosts::new(
@@ -613,9 +673,10 @@ async fn open_client(
             target.host_key_policy,
         ))),
         check_result: check_result.clone(),
-        host_port: format!("{}:{}", target.host, target.port),
+        host_port: format_host_port(&target.host, target.port),
     };
     // If a proxy is configured, connect through it first, then tunnel SSH over the proxy stream.
+    let via_proxy = target.proxy.is_some();
     let stream: tokio::net::TcpStream = if let Some(proxy) = &target.proxy {
         connect_through_proxy(proxy, target.host.as_str(), target.port).await?
     } else {
@@ -623,13 +684,14 @@ async fn open_client(
             .await
             .map_err(|e| format!("connect {addr}: {e}"))?
     };
+    let suffix = if via_proxy { " via proxy" } else { "" };
     tokio::time::timeout(
         Duration::from_secs(15),
         client::connect_stream(client_config(target), stream, handler),
     )
     .await
-    .map_err(|_| format!("connect {addr} via proxy: timed out after 15s"))?
-    .map_err(|e| format!("connect {addr} via proxy: {e}"))
+    .map_err(|_| format!("connect {addr}{suffix}: timed out after 15s"))?
+    .map_err(|e| format!("connect {addr}{suffix}: {e}"))
     .map(|h| (h, check_result))
 }
 
@@ -715,19 +777,8 @@ async fn socks5_handshake(
         return Err(format!("socks5 greeting rejected: {:02x?}", buf));
     }
 
-    // 2. Connect request: version 5, CMD=CONNECT (0x01), RSV=0x00, ATYP=DOMAINNAME (0x03)
-    let host_bytes = target_host.as_bytes();
-    if host_bytes.len() > 255 {
-        return Err("target hostname too long for SOCKS5".to_string());
-    }
-    let mut req = Vec::with_capacity(4 + 1 + host_bytes.len() + 2);
-    req.push(0x05); // VER
-    req.push(0x01); // CMD CONNECT
-    req.push(0x00); // RSV
-    req.push(0x03); // ATYP DOMAINNAME
-    req.push(host_bytes.len() as u8);
-    req.extend_from_slice(host_bytes);
-    req.extend_from_slice(&target_port.to_be_bytes());
+    // 2. Connect request: version 5, CMD=CONNECT (0x01), RSV=0x00, ATYP/address/port.
+    let req = socks5_connect_request(target_host, target_port)?;
     stream.write_all(&req).await.map_err(|e| e.to_string())?;
 
     let mut resp = [0u8; 4];
@@ -770,8 +821,9 @@ async fn http_connect_handshake(
 ) -> Result<tokio::net::TcpStream, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let authority = format_host_port(target_host, target_port);
     let request = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -1458,6 +1510,7 @@ async fn read_interactive_line(
     wake_cb: &WakeCallback,
     echo: bool,
 ) -> Result<String, String> {
+    const MAX_INTERACTIVE_INPUT: usize = 4096;
     let mut buf: Vec<u8> = Vec::new();
     let mut in_esc = false;
     let deadline = tokio::time::sleep(Duration::from_secs(120));
@@ -1513,9 +1566,9 @@ async fn read_interactive_line(
                                 }
                             }
                         }
-                        b if b >= 0x20 => {
+                        b if b >= 0x20 && buf.len() < MAX_INTERACTIVE_INPUT => {
                             buf.push(b);
-                            if echo && buf.len() <= 4096 {
+                            if echo {
                                 emit_auth_text(event_tx, vec![b], wake_cb);
                             }
                         }
@@ -1592,7 +1645,7 @@ async fn run_session(
         if parts.len() != 3 {
             emit(
                 event_tx,
-                TransportEvent::Error(format!("invalid port forward spec: {forward_spec}")),
+                TransportEvent::Notice(format!("invalid port forward spec: {forward_spec}")),
                 wake_cb,
             );
             continue;
@@ -1602,7 +1655,7 @@ async fn run_session(
             Err(_) => {
                 emit(
                     event_tx,
-                    TransportEvent::Error(format!(
+                    TransportEvent::Notice(format!(
                         "invalid local port in forward spec: {forward_spec}"
                     )),
                     wake_cb,
@@ -1616,7 +1669,7 @@ async fn run_session(
             Err(_) => {
                 emit(
                     event_tx,
-                    TransportEvent::Error(format!(
+                    TransportEvent::Notice(format!(
                         "invalid remote port in forward spec: {forward_spec}"
                     )),
                     wake_cb,
@@ -1640,7 +1693,7 @@ async fn run_session(
             )
             .await
             {
-                let _ = event_tx_listener.send(TransportEvent::Error(format!(
+                let _ = event_tx_listener.send(TransportEvent::Notice(format!(
                     "port forward listener {local_port} stopped: {e}"
                 )));
                 notify(&wake_cb_listener);
@@ -1706,7 +1759,7 @@ async fn run_port_forward_listener(
             Err(e) => {
                 emit(
                     &event_tx,
-                    TransportEvent::Error(format!("port forward accept error: {e}")),
+                    TransportEvent::Notice(format!("port forward accept error: {e}")),
                     &wake_cb,
                 );
                 continue;
@@ -1757,7 +1810,7 @@ async fn run_port_forward_listener(
                 Err(e) => {
                     emit(
                         &event_tx_clone,
-                        TransportEvent::Error(format!("port forward channel open failed: {e}")),
+                        TransportEvent::Notice(format!("port forward channel open failed: {e}")),
                         &wake_cb_clone,
                     );
                 }
@@ -1846,7 +1899,7 @@ async fn run_shell_channel(task: ShellChannelTask) {
             if let Err(e) = channel.data_bytes(bytes).await {
                 emit(
                     event_tx,
-                    TransportEvent::Error(format!("startup command: {e}")),
+                    TransportEvent::Notice(format!("startup command: {e}")),
                     wake_cb,
                 );
             }
@@ -2056,7 +2109,17 @@ fn handle_shell_bytes(
     }
     // Awaiting upload file selection for remote `rz`: accumulate wire frames (bounded).
     if let Some((held, _)) = zm.awaiting_upload.as_mut() {
-        if held.len() < 8 * 1024 * 1024 {
+        const MAX_HELD: usize = 8 * 1024 * 1024;
+        if held.len().saturating_add(data.len()) > MAX_HELD {
+            // Refuse to silently drop part of the pending frame stream: abort the pending
+            // upload session cleanly instead.
+            zm.awaiting_upload = None;
+            emit(
+                event_tx,
+                TransportEvent::Zmodem(ZmTransportEvent::Cancelled),
+                wake_cb,
+            );
+        } else {
             held.extend_from_slice(data);
         }
         return;
@@ -2415,6 +2478,140 @@ async fn run_sftp_subsystem(
     }
 }
 
+fn temp_counter() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Builds a hidden temporary sibling remote path for an upload so the final destination
+/// is only replaced after the upload has completed successfully.
+fn upload_temp_remote_path(remote: &str) -> String {
+    let n = temp_counter();
+    let pid = std::process::id();
+    match remote.rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => {
+            format!("{dir}/.{name}.zzzterm-upload-{pid}-{n}")
+        }
+        _ => format!("{remote}.zzzterm-upload-{pid}-{n}"),
+    }
+}
+
+fn remote_backup_path(remote: &str) -> String {
+    format!(
+        "{remote}.zzzterm-bak-{}-{}",
+        std::process::id(),
+        temp_counter()
+    )
+}
+
+/// Creates a new, unique partial file next to `target` (never truncates `target`).
+async fn create_local_partial_file(
+    target: &std::path::Path,
+) -> Result<(tokio::fs::File, PathBuf), String> {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    for _ in 0..64 {
+        let part_name = format!(
+            ".{name}.zzzterm-part-{}-{}",
+            std::process::id(),
+            temp_counter()
+        );
+        let part = match parent {
+            Some(dir) => dir.join(part_name),
+            None => PathBuf::from(part_name),
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .await
+        {
+            Ok(file) => return Ok((file, part)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", part.display())),
+        }
+    }
+    Err("could not allocate a temporary download file".to_string())
+}
+
+/// Moves `part` over `target` preserving `target` if the replacement fails. On Unix the
+/// first rename atomically replaces the target; on Windows (where rename fails if the
+/// target exists) the existing file is moved to a backup, swapped, and restored on error.
+async fn replace_local_file(
+    part: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    if tokio::fs::rename(part, target).await.is_ok() {
+        return Ok(());
+    }
+    let backup = target.with_file_name(format!(
+        ".{}.zzzterm-bak-{}-{}",
+        target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string()),
+        std::process::id(),
+        temp_counter()
+    ));
+    if tokio::fs::rename(target, &backup).await.is_err() {
+        return Err(format!("rename into {}", target.display()));
+    }
+    match tokio::fs::rename(part, target).await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(&backup).await;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tokio::fs::rename(&backup, target).await;
+            Err(format!("rename into {}: {e}", target.display()))
+        }
+    }
+}
+
+/// Finalizes an uploaded temporary remote file onto `remote`, preserving any existing
+/// remote file until the replacement succeeds.
+async fn finalize_remote_upload(
+    sftp: &SftpSession,
+    temp: &str,
+    remote: &str,
+) -> Result<(), String> {
+    if sftp
+        .rename(temp.to_string(), remote.to_string())
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // Some servers refuse rename-over-existing; never move a directory out of the way.
+    if let Ok(meta) = sftp.metadata(remote.to_string()).await
+        && meta.is_dir()
+    {
+        return Err(format!("destination is a directory: {remote}"));
+    }
+    let backup = remote_backup_path(remote);
+    if sftp
+        .rename(remote.to_string(), backup.clone())
+        .await
+        .is_err()
+    {
+        return Err(format!("rename {temp} -> {remote} failed"));
+    }
+    match sftp.rename(temp.to_string(), remote.to_string()).await {
+        Ok(()) => {
+            let _ = sftp.remove_file(backup).await;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = sftp.rename(backup, remote.to_string()).await;
+            Err(format!("rename {temp} -> {remote}: {e}"))
+        }
+    }
+}
+
 async fn upload_file(
     sftp: &SftpSession,
     local: &std::path::Path,
@@ -2429,7 +2626,10 @@ async fn upload_file(
         Err(e) => return XferEnd::Failed(format!("open {}: {e}", local.display())),
     };
     let total = local_file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let mut remote_file = match sftp.create(remote.to_string()).await {
+    // Upload into a temporary sibling so cancelling/failing never truncates an existing
+    // remote file; the destination is only replaced once the full file is written.
+    let temp_remote = upload_temp_remote_path(remote);
+    let mut remote_file = match sftp.create(temp_remote.clone()).await {
         Ok(f) => f,
         Err(e) => return XferEnd::Failed(format!("remote create {remote}: {e}")),
     };
@@ -2477,15 +2677,28 @@ async fn upload_file(
 
     match outcome {
         XferEnd::Done => match remote_file.close().await {
-            Ok(()) => XferEnd::Done,
-            Err(e) => XferEnd::Failed(format!("close remote file: {e}")),
+            Ok(()) => match finalize_remote_upload(sftp, &temp_remote, remote).await {
+                Ok(()) => XferEnd::Done,
+                Err(e) => {
+                    let _ = sftp.remove_file(temp_remote).await;
+                    XferEnd::Failed(format!("finalize remote {remote}: {e}"))
+                }
+            },
+            Err(e) => {
+                let _ = sftp.remove_file(temp_remote).await;
+                XferEnd::Failed(format!("close remote file: {e}"))
+            }
         },
         XferEnd::Cancelled => {
             drop(remote_file);
-            let _ = sftp.remove_file(remote.to_string()).await;
+            let _ = sftp.remove_file(temp_remote).await;
             XferEnd::Cancelled
         }
-        other => other,
+        XferEnd::Failed(e) => {
+            drop(remote_file);
+            let _ = sftp.remove_file(temp_remote).await;
+            XferEnd::Failed(e)
+        }
     }
 }
 
@@ -2493,17 +2706,18 @@ async fn download_file(
     sftp: &SftpSession,
     remote: &str,
     local: &std::path::Path,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
     id: u64,
     tx: &std::sync::mpsc::Sender<SftpEvent>,
     wake: &WakeCallback,
 ) -> XferEnd {
     if let Some(parent) = local.parent()
+        && !parent.as_os_str().is_empty()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
         return XferEnd::Failed(format!("mkdir {}: {e}", parent.display()));
     }
-    let mut remote_file = match sftp.open(remote.to_string()).await {
+    let remote_file = match sftp.open(remote.to_string()).await {
         Ok(f) => f,
         Err(e) => return XferEnd::Failed(format!("remote open {remote}: {e}")),
     };
@@ -2513,9 +2727,23 @@ async fn download_file(
         .ok()
         .and_then(|m| m.size)
         .unwrap_or(0);
-    let mut local_file = match tokio::fs::File::create(local).await {
-        Ok(f) => f,
-        Err(e) => return XferEnd::Failed(format!("create {}: {e}", local.display())),
+    download_stream(remote_file, local, total, cancel_rx, id, tx, wake).await
+}
+
+/// Copies `remote_file` into a temporary sibling of `local` and atomically replaces `local`
+/// only after the transfer finishes; cancel/failure leaves any existing local file intact.
+async fn download_stream<R: AsyncRead + Unpin>(
+    mut remote_file: R,
+    local: &std::path::Path,
+    total: u64,
+    mut cancel_rx: watch::Receiver<bool>,
+    id: u64,
+    tx: &std::sync::mpsc::Sender<SftpEvent>,
+    wake: &WakeCallback,
+) -> XferEnd {
+    let (mut local_file, part_path) = match create_local_partial_file(local).await {
+        Ok(v) => v,
+        Err(e) => return XferEnd::Failed(e),
     };
 
     let mut buf = vec![0u8; 32 * 1024];
@@ -2562,6 +2790,11 @@ async fn download_file(
     match outcome {
         XferEnd::Done => match local_file.flush().await {
             Ok(()) => {
+                drop(local_file);
+                if let Err(e) = replace_local_file(&part_path, local).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return XferEnd::Failed(e);
+                }
                 emit_sftp(
                     tx,
                     SftpEvent::Progress {
@@ -2574,16 +2807,20 @@ async fn download_file(
                 );
                 XferEnd::Done
             }
-            Err(e) => XferEnd::Failed(e.to_string()),
+            Err(e) => {
+                drop(local_file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                XferEnd::Failed(e.to_string())
+            }
         },
         XferEnd::Cancelled => {
             drop(local_file);
-            let _ = tokio::fs::remove_file(local).await;
+            let _ = tokio::fs::remove_file(&part_path).await;
             XferEnd::Cancelled
         }
         XferEnd::Failed(e) => {
             drop(local_file);
-            let _ = tokio::fs::remove_file(local).await;
+            let _ = tokio::fs::remove_file(&part_path).await;
             XferEnd::Failed(e)
         }
     }
@@ -2680,5 +2917,143 @@ mod tests {
         assert!(path_within_root(root, &root.join("a.txt")));
         assert!(!path_within_root(root, &root.join("../escape.txt")));
         assert!(!path_within_root(root, std::path::Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn host_port_formatting_brackets_bare_ipv6_and_socks_uses_ip_atyp() {
+        assert_eq!(format_host_port("example.com", 22), "example.com:22");
+        assert_eq!(format_host_port("127.0.0.1", 2222), "127.0.0.1:2222");
+        assert_eq!(format_host_port("::1", 22), "[::1]:22");
+        assert_eq!(format_host_port("[::1]", 2222), "[::1]:2222");
+
+        let v4 = socks5_connect_request("127.0.0.1", 2222).unwrap();
+        assert_eq!(&v4[..4], &[0x05, 0x01, 0x00, 0x01]);
+        assert_eq!(&v4[4..8], &[127, 0, 0, 1]);
+        assert_eq!(&v4[8..], &2222u16.to_be_bytes());
+
+        let v6 = socks5_connect_request("[::1]", 22).unwrap();
+        assert_eq!(&v6[..4], &[0x05, 0x01, 0x00, 0x04]);
+        assert_eq!(v6.len(), 4 + 16 + 2);
+
+        let host = socks5_connect_request("example.com", 22).unwrap();
+        assert_eq!(&host[..5], b"\x05\x01\x00\x03\x0b");
+        assert_eq!(&host[5..16], b"example.com");
+    }
+
+    #[tokio::test]
+    async fn interactive_line_caps_unbounded_input() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+        let wake: WakeCallback = Arc::new(Mutex::new(None));
+        let mut input = vec![b'a'; 10_000];
+        input.push(b'\r');
+        cmd_tx.send(TransportCommand::Input(input)).unwrap();
+        let line = read_interactive_line(&mut cmd_rx, &ev_tx, &wake, false)
+            .await
+            .unwrap();
+        assert_eq!(line.len(), 4096, "interactive input buffer must be capped");
+    }
+
+    #[test]
+    fn awaiting_upload_overflow_cancels_instead_of_silently_dropping() {
+        let mut zm = ShellZmState {
+            enabled: true,
+            download_dir: PathBuf::from("/tmp"),
+            sniff_holdback: Vec::new(),
+            active: None,
+            awaiting_upload: Some((vec![0u8; 8 * 1024 * 1024], Instant::now())),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake: WakeCallback = Arc::new(Mutex::new(None));
+        handle_shell_bytes(b"extra", &mut zm, &tx, &wake);
+        assert!(zm.awaiting_upload.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TransportEvent::Zmodem(ZmTransportEvent::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn upload_temp_path_is_a_hidden_sibling_of_destination() {
+        let temp = upload_temp_remote_path("/home/user/data.bin");
+        assert!(temp.starts_with("/home/user/."));
+        assert!(temp.contains("data.bin"));
+        assert_ne!(temp, "/home/user/data.bin");
+        assert!(!temp.contains(".."));
+    }
+
+    #[tokio::test]
+    async fn download_stream_cancel_preserves_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zzzterm-dl-cancel-{}-{}",
+            std::process::id(),
+            temp_counter()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("existing.txt");
+        tokio::fs::write(&target, b"old-content").await.unwrap();
+        let (mut client, server) = tokio::io::duplex(64);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+        let wake: WakeCallback = Arc::new(Mutex::new(None));
+        let target_task = target.clone();
+        let ev_task = ev_tx.clone();
+        let wake_task = wake.clone();
+        let task = tokio::spawn(async move {
+            download_stream(
+                server,
+                &target_task,
+                100,
+                cancel_rx,
+                9,
+                &ev_task,
+                &wake_task,
+            )
+            .await
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"partial")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_tx.send(true).unwrap();
+        let outcome = task.await.unwrap();
+        assert!(matches!(outcome, XferEnd::Cancelled));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"old-content");
+        let mut rd = tokio::fs::read_dir(&dir).await.unwrap();
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains("zzzterm-part"), "stale part file: {name}");
+        }
+        drop(client);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_stream_success_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zzzterm-dl-done-{}-{}",
+            std::process::id(),
+            temp_counter()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("file.txt");
+        tokio::fs::write(&target, b"old").await.unwrap();
+        let (mut client, server) = tokio::io::duplex(64);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+        let wake: WakeCallback = Arc::new(Mutex::new(None));
+        let target_task = target.clone();
+        let ev_task = ev_tx.clone();
+        let wake_task = wake.clone();
+        let task = tokio::spawn(async move {
+            download_stream(server, &target_task, 7, cancel_rx, 10, &ev_task, &wake_task).await
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"newdata")
+            .await
+            .unwrap();
+        drop(client);
+        assert!(matches!(task.await.unwrap(), XferEnd::Done));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"newdata");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

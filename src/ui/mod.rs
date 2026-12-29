@@ -397,13 +397,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Global page-style zoom scales every control (title bar, sidebar, dialogs, terminal).
     cx.zoom(s.settings.ui_scale.max(0.1));
     cx.keyboard_focus_only();
-    let dark = s
-        .main
-        .theme
-        .dark_override()
-        .unwrap_or_else(|| cx.system_dark());
-    let p = Paint::from_cx(cx, Some(dark), s.main.density);
     let pal = theme::Palette::resolve(s.main.theme, s.settings.color_scheme, cx.system_dark());
+    let dark = pal.dark;
+    let p = Paint::from_cx(cx, Some(dark), s.main.density);
     let mut layer = Vec::new();
 
     let terminal_area = col()

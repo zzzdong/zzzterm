@@ -24,22 +24,20 @@ pub struct SftpState {
     pub upload_edit: TextEdit,
     pub zmodem_upload_edit: TextEdit,
     pub download_dir: String,
+    pub download_dir_edit: TextEdit,
 }
 
 impl Default for SftpState {
     fn default() -> Self {
+        let download_dir = crate::store::default_download_dir()
+            .to_string_lossy()
+            .into_owned();
         Self {
             open: false,
             upload_edit: TextEdit::new(""),
             zmodem_upload_edit: TextEdit::new(""),
-            download_dir: crate::store::home_dir()
-                .map(|h| h.join("Downloads").to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    std::env::temp_dir()
-                        .join("zzzterm-downloads")
-                        .to_string_lossy()
-                        .into_owned()
-                }),
+            download_dir_edit: TextEdit::new(&download_dir),
+            download_dir,
         }
     }
 }
@@ -54,6 +52,8 @@ pub struct TabSftpState {
     /// Selected file indices (multi-select with Ctrl/Cmd-click).
     pub selected: Vec<usize>,
     pub loading: bool,
+    /// Directory path of the newest outstanding `List` request (stale responses are ignored).
+    pub pending_list_path: Option<String>,
     pub initial_requested: bool,
     pub error: Option<String>,
 }

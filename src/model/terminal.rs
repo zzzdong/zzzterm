@@ -32,6 +32,8 @@ pub struct TermHandle {
     pub(crate) host_key_result: Option<crate::known_hosts::HostKeyCheckResult>,
     /// Reason for the most recent disconnect/error (cleared on reconnect).
     pub disconnect_reason: Option<String>,
+    /// Most recent non-fatal transport notice (e.g. port-forward failure).
+    pub last_notice: Option<String>,
     /// Local shell process (set for local terminal tabs, None for SSH tabs).
     local_shell: Option<LocalShell>,
 }
@@ -62,6 +64,7 @@ impl TermHandle {
             sel_bg: None,
             host_key_result: None,
             disconnect_reason: None,
+            last_notice: None,
             local_shell: None,
         };
         me.refresh_snapshot();
@@ -117,6 +120,7 @@ impl TermHandle {
             sel_bg: None,
             host_key_result: None,
             disconnect_reason: None,
+            last_notice: None,
             local_shell: None,
         };
         me.refresh_snapshot();
@@ -157,6 +161,7 @@ impl TermHandle {
             sel_bg: None,
             host_key_result: None,
             disconnect_reason: None,
+            last_notice: None,
             local_shell: Some(local_shell),
         };
         me.refresh_snapshot();
@@ -237,6 +242,9 @@ impl TermHandle {
                     TransportEvent::Error(msg) => {
                         self.disconnect_reason = Some(msg.clone());
                         *conn = ConnectionStatus::Error(msg);
+                    }
+                    TransportEvent::Notice(msg) => {
+                        self.last_notice = Some(msg);
                     }
                     TransportEvent::Zmodem(zm) => self.zm_events.push(zm),
                     TransportEvent::HostKey(result) => {
@@ -403,7 +411,6 @@ pub struct TabState {
     pub term_right: Option<TermHandle>,
     pub conn_right: Option<ConnectionStatus>,
     pub sftp: TabSftpState,
-    pub sftp_enabled: bool,
     pub split: bool,
     /// Which pane receives keyboard/paste/search actions when split.
     pub focus_right: bool,
@@ -414,6 +421,10 @@ pub struct TabState {
     pub zmodem_speed: String,
     pub zmodem_notice: Option<String>,
     pub(crate) zm_cfg_sent: Option<(bool, String)>,
+    /// Sniffer policy last sent to the split right pane (if any).
+    pub(crate) zm_cfg_sent_right: Option<(bool, String)>,
+    /// Whether the active ZMODEM session belongs to the right split pane.
+    pub zm_pane_right: bool,
     pub target_label: String,
     pub username_host: String,
     /// Original SSH target (when connected via SSH); used by "复制标签页" to open a fresh connection.
@@ -444,6 +455,15 @@ impl TabState {
             return right;
         }
         &self.term
+    }
+
+    /// Returns the SSH session for the given pane (left = false, right = true).
+    pub fn session_for_pane(&self, right: bool) -> Option<&SshSessionHandle> {
+        if right {
+            self.term_right.as_ref()?.session.as_ref()
+        } else {
+            self.term.session.as_ref()
+        }
     }
 
     pub fn focused_term_mut(&mut self) -> &mut TermHandle {
@@ -510,20 +530,21 @@ impl TabState {
             return;
         };
         let hits = self.focused_term().vt.search(&query);
-        if hits == self.search_matches {
-            return;
+        if hits != self.search_matches {
+            let current_line = self.search_matches.get(self.search_current).map(|h| h.line);
+            self.search_matches = hits;
+            if let Some(line) = current_line
+                && let Some(idx) = self.search_matches.iter().position(|h| h.line == line)
+            {
+                self.search_current = idx;
+            } else if self.search_matches.is_empty() {
+                self.search_current = 0;
+            } else {
+                self.search_current = self.search_current.min(self.search_matches.len() - 1);
+            }
         }
-        let current_line = self.search_matches.get(self.search_current).map(|h| h.line);
-        self.search_matches = hits;
-        if let Some(line) = current_line
-            && let Some(idx) = self.search_matches.iter().position(|h| h.line == line)
-        {
-            self.search_current = idx;
-        } else if self.search_matches.is_empty() {
-            self.search_current = 0;
-        } else {
-            self.search_current = self.search_current.min(self.search_matches.len() - 1);
-        }
+        // `VtTerm::feed` clears highlights on every output chunk; always re-apply them
+        // even when the set of matches did not change.
         self.sync_search_highlights();
     }
 
@@ -556,7 +577,12 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 pub fn valid_sftp_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
 }
 
 /// Best-effort local user name used as the default for quick connect.
@@ -588,4 +614,59 @@ pub(crate) fn apply_term_style(
         search_current_bg: palette.accent.alpha(0.62),
         scrollback_lines: settings.scrollback_lines,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::TransportEvent;
+
+    #[test]
+    fn valid_sftp_name_rejects_control_characters() {
+        assert!(valid_sftp_name("normal.txt"));
+        assert!(!valid_sftp_name("bad\nname"));
+        assert!(!valid_sftp_name("bad\x1bname"));
+        assert!(!valid_sftp_name(".."));
+        assert!(!valid_sftp_name("a/b"));
+        assert!(!valid_sftp_name("a\\b"));
+        assert!(!valid_sftp_name(""));
+    }
+
+    #[test]
+    fn notice_event_does_not_mark_connection_as_error() {
+        let (handle, _cmd_rx, _sftp_rx, event_tx) =
+            crate::transport::test_session_handle_with_events();
+        let waker_slot = Arc::new(Mutex::new(None));
+        let mut term = TermHandle::from_session(
+            handle,
+            VtTermConfig::new(
+                80,
+                24,
+                "monospace",
+                100,
+                Color::srgb(0xffffff),
+                Color::srgb(0),
+            ),
+            &waker_slot,
+        );
+        let mut conn = ConnectionStatus::Connecting;
+        event_tx.send(TransportEvent::Connected).unwrap();
+        event_tx
+            .send(TransportEvent::Notice(
+                "port forward channel open failed".into(),
+            ))
+            .unwrap();
+        assert!(term.pump(&mut conn));
+        assert_eq!(
+            conn,
+            ConnectionStatus::Connected,
+            "non-fatal notice must not turn the session into an error banner"
+        );
+        assert!(
+            term.last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("port forward")
+        );
+    }
 }

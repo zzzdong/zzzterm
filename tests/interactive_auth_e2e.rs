@@ -169,6 +169,7 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             accept_unknown_host: true,
             startup_command: String::new(),
             last_used: 0,
+            persist_secrets: true,
         });
         s.connect_host(extra_id);
         s.terminal_focused = true;

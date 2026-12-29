@@ -666,6 +666,10 @@ impl VtTerm {
         }
     }
 
+    pub fn has_search_highlights(&self) -> bool {
+        !self.search_highlights.is_empty()
+    }
+
     pub fn clear_search_highlights(&mut self) {
         if !self.search_highlights.is_empty() {
             self.search_highlights.clear();
@@ -950,6 +954,16 @@ impl VtTerm {
     }
 }
 
+/// Returns true when an OSC 8 hyperlink URI may be handed to the system browser.
+/// Only HTTP(S) URLs without control characters/whitespace are allowed.
+pub fn is_safe_hyperlink(uri: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = uri.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 fn scale_rgb(rgb: Rgb, k: f32) -> Rgb {
     Rgb {
         r: ((rgb.r as f32 * k).round().clamp(0.0, 255.0)) as u8,
@@ -1225,6 +1239,18 @@ mod tests {
             VtTerm::encode_mouse_report(0, 0, 0, false, false),
             vec![0x1b, b'[', b'M', 32, 33, 33]
         );
+    }
+
+    #[test]
+    fn hyperlink_scheme_allowlist_only_accepts_http_and_https() {
+        assert!(is_safe_hyperlink("https://example.com/path"));
+        assert!(is_safe_hyperlink("HTTP://example.com"));
+        assert!(!is_safe_hyperlink("file:///etc/passwd"));
+        assert!(!is_safe_hyperlink("javascript:alert(1)"));
+        assert!(!is_safe_hyperlink("ssh://user@host"));
+        assert!(!is_safe_hyperlink("https://example.com/a b"));
+        assert!(!is_safe_hyperlink("https://example.com/\x1b"));
+        assert!(!is_safe_hyperlink(""));
     }
 
     #[test]

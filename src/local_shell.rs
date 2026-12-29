@@ -320,15 +320,25 @@ fn spawn_platform(
     Ok((reader, Arc::new(Mutex::new(writer)), child, pair.master))
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(name);
-    if direct.is_file() {
-        return Some(direct);
+fn is_explicit_path(name: &str) -> bool {
+    name.contains('/') || name.contains('\\') || (name.len() >= 2 && name.as_bytes()[1] == b':')
+}
+
+fn which_in(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if is_explicit_path(name) {
+        let direct = PathBuf::from(name);
+        return direct.is_file().then_some(direct);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    let path = path?;
+    std::env::split_paths(path)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    // Bare executable names must only be resolved through PATH, never the current
+    // working directory (prevents a planted `pwsh.exe` in a project folder from running).
+    which_in(name, std::env::var_os("PATH").as_deref())
 }
 
 impl Drop for LocalShell {
@@ -401,6 +411,37 @@ mod tests {
             joined.contains("zzzterm-local-ok"),
             "本地 shell 应回显并执行命令，实际输出: {joined:?}"
         );
+    }
+
+    #[test]
+    fn which_only_resolves_bare_names_from_path_not_cwd() {
+        assert!(!is_explicit_path("bash"));
+        assert!(!is_explicit_path("pwsh.exe"));
+        assert!(is_explicit_path("/bin/sh"));
+        assert!(is_explicit_path("C:\\Windows\\cmd.exe"));
+        assert!(is_explicit_path("dir/tool"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "zzzterm-which-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("zzzterm-fake-shell");
+        std::fs::write(&exe, b"x").unwrap();
+        let path_var = std::ffi::OsString::from(dir.to_string_lossy().into_owned());
+        assert_eq!(
+            which_in("zzzterm-fake-shell", Some(&path_var)),
+            Some(exe.clone())
+        );
+        assert_eq!(
+            which_in(&exe.to_string_lossy(), Some(std::ffi::OsStr::new(""))),
+            Some(exe)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

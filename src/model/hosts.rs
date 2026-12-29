@@ -179,6 +179,10 @@ pub struct HostEntry {
     pub startup_command: String,
     /// Unix timestamp (seconds) of the last successful connection attempt; 0 = never.
     pub last_used: u64,
+    /// Whether secrets (password/key passphrase/jump password) may be written to
+    /// `workspace.conf`. When false, the in-memory copy still keeps them for the current
+    /// session but every persistence/export path redacts them.
+    pub persist_secrets: bool,
 }
 
 impl Default for HostEntry {
@@ -205,6 +209,7 @@ impl Default for HostEntry {
             accept_unknown_host: true,
             startup_command: String::new(),
             last_used: 0,
+            persist_secrets: true,
         }
     }
 }
@@ -214,7 +219,7 @@ impl HostEntry {
         let auth = match self.auth {
             AuthMethod::Password => SshAuth::Password(self.password.clone()),
             AuthMethod::PrivateKey => SshAuth::KeyFile {
-                path: self.key_path.clone().into(),
+                path: crate::store::expand_tilde(&self.key_path).into(),
                 passphrase: (!self.key_passphrase.is_empty()).then(|| self.key_passphrase.clone()),
             },
             AuthMethod::Agent => SshAuth::Agent,

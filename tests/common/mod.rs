@@ -247,6 +247,7 @@ fn fixture_host(
         last_used: 0,
         proxy: None,
         port_forwards: Vec::new(),
+        persist_secrets: true,
     }
 }
 

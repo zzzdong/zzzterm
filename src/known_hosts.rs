@@ -73,6 +73,7 @@ impl KnownHosts {
     /// - Mismatch: key exists for this host but differs -> RejectedMismatch
     /// - Unknown: no key for this host -> Added (Accept/Ask) or RejectedUnknown (Strict)
     pub fn check(&self, host: &str, port: u16, key: &PublicKeyOrCertificate) -> HostKeyCheckResult {
+        let host = strip_brackets(host);
         let Some((fingerprint, ssh_pk)) = key_parts(key) else {
             // Certificates cannot be verified against known_hosts entries here; fail closed
             // rather than accepting an unverified host key (MITM protection).
@@ -164,9 +165,17 @@ pub fn server_key_parts(key: &PublicKeyOrCertificate) -> Option<(String, String,
     }
 }
 
+fn strip_brackets(host: &str) -> &str {
+    let host = host.trim();
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// OpenSSH known_hosts host pattern for `host:port`: bare host on port 22,
 /// `[host]:port` otherwise. russh's `check_known_hosts_path` matches this exact form.
 fn host_pattern(host: &str, port: u16) -> String {
+    let host = strip_brackets(host);
     if port == 22 {
         host.to_string()
     } else {
@@ -199,6 +208,7 @@ fn learn(
 
 /// Returns saved keys for a host from the known_hosts file as fingerprints.
 fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String> {
+    let host = strip_brackets(host);
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -462,6 +472,16 @@ X8qNe1ELozt/ZMjFDCb+AAAACE1vQE1vLVBDAQIDBAU=\n\
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_hosts_use_bracketed_non_default_port_patterns() {
+        assert_eq!(host_pattern("::1", 22), "::1");
+        assert_eq!(host_pattern("::1", 2222), "[::1]:2222");
+        assert_eq!(host_pattern("[::1]", 2222), "[::1]:2222");
+        assert_eq!(host_pattern("[::1]", 22), "::1");
+        assert_eq!(strip_brackets("[::1]"), "::1");
+        assert_eq!(strip_brackets("::1"), "::1");
     }
 
     #[test]

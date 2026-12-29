@@ -200,7 +200,7 @@ fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
                 s.connect_host(hid);
             }
         }
-        "disconnect-active" => s.close_active_tab(),
+        "disconnect-active" => s.disconnect_active_tab(),
         "reconnect-active" => {
             if let Some(tab_id) = s.main.active_tab
                 && s.reconnect_tab(tab_id)
@@ -1093,10 +1093,6 @@ pub fn tab_bar(s: &AppState, p: Paint, pal: Palette) -> El {
                 }))
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.main.sftp.open = !s.main.sftp.open;
-                    let open = s.main.sftp.open;
-                    if let Some(t) = s.active_tab_mut() {
-                        t.sftp_enabled = open;
-                    }
                     tx.instant();
                 }),
         )
@@ -1265,7 +1261,9 @@ fn handle_terminal_drag(s: &mut AppState, d: &rune::Drag, tx: &mut Tx, tab_id: T
                 && d.clicks == 1
                 && let Some(uri) = s.pane_hyperlink_at(tab_id, right, row, col)
             {
-                let _ = tx.open_url(&uri);
+                if crate::vt::is_safe_hyperlink(&uri) {
+                    let _ = tx.open_url(&uri);
+                }
                 return;
             }
             s.begin_terminal_selection(tab_id, right, row, col, d.clicks);

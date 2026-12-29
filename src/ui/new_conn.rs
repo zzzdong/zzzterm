@@ -176,7 +176,7 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                 ))
                 .child(
                     Checkbox::new(f.save_to_keychain)
-                        .label("保存到系统密钥链")
+                        .label("保存密码到工作区（明文）")
                         .on_toggle(|s: &mut AppState| {
                             if let Some(f) = &mut s.new_conn {
                                 f.save_to_keychain = !f.save_to_keychain;
@@ -229,9 +229,11 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
                                     if let Some(f) = &mut s.new_conn
                                         && f.key_path.text.trim().is_empty()
                                     {
-                                        let home = std::env::var("HOME").unwrap_or_default();
-                                        f.key_path =
-                                            TextEdit::new(format!("{home}/.ssh/id_ed25519"));
+                                        let home = crate::store::home_dir().unwrap_or_default();
+                                        f.key_path = TextEdit::new(format!(
+                                            "{}/.ssh/id_ed25519",
+                                            home.display()
+                                        ));
                                     }
                                     tx.instant();
                                 })
