@@ -83,7 +83,7 @@ impl CompiledTrigger {
             return result;
         }
         if self.regex.is_match(text) {
-            self.trigger.hits += 1;
+            self.trigger.hits = self.trigger.hits.saturating_add(1);
             if let Some(send) = &self.trigger.auto_send {
                 let mut bytes = send.as_bytes().to_vec();
                 if self.trigger.auto_send_newline {
@@ -105,11 +105,17 @@ impl CompiledTrigger {
 #[derive(Clone, Debug, Default)]
 pub struct TriggerEngine {
     triggers: Vec<CompiledTrigger>,
+    /// Last scanned snapshot; avoids re-firing when poll runs with unchanged screen text.
+    last_scanned: Option<String>,
 }
 
 impl TriggerEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triggers.is_empty()
     }
 
     /// Adds a trigger (compiles its regex).
@@ -143,6 +149,10 @@ impl TriggerEngine {
     /// Scans output text against all triggers. Returns aggregated actions.
     pub fn scan(&mut self, text: &str) -> TriggerResult {
         let mut result = TriggerResult::default();
+        if self.triggers.is_empty() || self.last_scanned.as_deref() == Some(text) {
+            return result;
+        }
+        self.last_scanned = Some(text.to_string());
         for t in &mut self.triggers {
             let r = t.test(text);
             if !r.send_input.is_empty() {
@@ -158,6 +168,7 @@ impl TriggerEngine {
         for t in &mut self.triggers {
             t.trigger.hits = 0;
         }
+        self.last_scanned = None;
     }
 }
 
@@ -203,6 +214,11 @@ mod tests {
         let result = engine.scan("login: admin\r\nPassword: ");
         assert_eq!(String::from_utf8_lossy(&result.send_input), "s3cr3t\r");
         assert_eq!(result.notifications.len(), 1);
+        assert_eq!(engine.triggers()[0].hits, 1);
+
+        // Polling with unchanged screen text must not re-fire the trigger.
+        let again = engine.scan("login: admin\r\nPassword: ");
+        assert!(again.send_input.is_empty());
         assert_eq!(engine.triggers()[0].hits, 1);
     }
 

@@ -2,26 +2,26 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 ![Rust Edition](https://img.shields.io/badge/Rust-Edition%202024-orange)
-[![Version](https://img.shields.io/badge/version-0.1.1-blue)](https://github.com/zzzdong/zzzterm/releases/tag/v0.1.1)
+[![Version](https://img.shields.io/badge/version-0.1.2-blue)](https://github.com/zzzdong/zzzterm/releases/tag/v0.1.2)
 
 基于 [Rune](https://github.com/anomalyco/rune) 构建的现代化 SSH 终端，以 [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 作为 VT 解析引擎、[`russh`](https://crates.io/crates/russh) 作为纯 Rust SSH 传输层，支持 **SFTP**、**ZMODEM**、**交互式登录 / MFA 二次验证**、**ProxyJump 跳板机**、**工作区持久化**、**`~/.ssh/config` 导入**、**分屏**、**鼠标选区**、**滚轮回溯**与**全缓冲搜索**。UI 采用 `anomaly-rune-ui` 组件与 Tokyo Night 配色，终端使用 Rune `El::grid` 直接渲染宽字符、emoji 与 256 色内容。
 
 仓库地址：<https://github.com/zzzdong/zzzterm>
 
-## 下载与安装（v0.1.1）
+## 下载与安装（v0.1.2）
 
-推送 `v0.1.1` 标签后，`.github/workflows/release.yml` 会先复用 CI 完成 lint 与全量测试，再构建并发布 Windows x86_64 便携版：
+推送 `v0.1.2` 标签后，`.github/workflows/release.yml` 会先复用 CI 完成 lint 与全量测试，再构建并发布 Windows x86_64 便携版：
 
 | 文件 | 说明 |
 |---|---|
-| `zzzterm-0.1.1-windows-x86_64.zip` | 便携版，含 `zzzterm.exe`、`README.md`、`LICENSE`，解压即用 |
-| `zzzterm-0.1.1-windows-x86_64.zip.sha256` | 压缩包 SHA256 校验值 |
+| `zzzterm-0.1.2-windows-x86_64.zip` | 便携版，含 `zzzterm.exe`、`README.md`、`LICENSE`，解压即用 |
+| `zzzterm-0.1.2-windows-x86_64.zip.sha256` | 压缩包 SHA256 校验值 |
 
 下载后用 PowerShell 校验完整性：
 
 ```powershell
-Get-FileHash .\zzzterm-0.1.1-windows-x86_64.zip -Algorithm SHA256
-Get-Content .\zzzterm-0.1.1-windows-x86_64.zip.sha256
+Get-FileHash .\zzzterm-0.1.2-windows-x86_64.zip -Algorithm SHA256
+Get-Content .\zzzterm-0.1.2-windows-x86_64.zip.sha256
 ```
 
 Linux / macOS 从源码构建（Rust stable，无需额外系统依赖）：
@@ -160,7 +160,7 @@ cargo build --release --offline
 
 `build-windows` 作业通过 `cargo build --release --locked` 生成便携发行包 `zzzterm-<version>-windows-x86_64.zip`（含 `zzzterm.exe`、`README.md`、`LICENSE`）与 `.sha256` 校验文件，并作为 workflow artifact 上传；推送 `v*` 标签时自动发布到 GitHub Release。
 
-0.1.1 仅提供 Windows x86_64 便携包；Linux/macOS 可按上文从源码构建，暂不提供对应发行包与安装包签名。
+0.1.2 仅提供 Windows x86_64 便携包；Linux/macOS 可按上文从源码构建，暂不提供对应发行包与安装包签名。
 
 ## 使用指南
 

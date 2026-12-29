@@ -67,6 +67,12 @@ pub struct SshTarget {
     pub port_forwards: Vec<String>,
     /// Optional command sent to the remote shell right after the PTY starts (with `\r`).
     pub startup_command: Option<String>,
+    /// known_hosts path captured on the spawning (UI) thread so per-thread config
+    /// overrides are visible to the dedicated transport runtime thread.
+    pub known_hosts_path: Option<PathBuf>,
+    /// Shared host-key check result slot so rejections are reported even when
+    /// authentication fails after the handshake.
+    pub host_key_result: Arc<Mutex<Option<HostKeyCheckResult>>>,
 }
 
 impl SshTarget {
@@ -90,6 +96,22 @@ impl SshTarget {
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            known_hosts_path: None,
+            host_key_result: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Binds the resolved known_hosts path and host-key result slot onto this target
+    /// and its entire jump chain.
+    pub fn bind_session_context(
+        &mut self,
+        path: PathBuf,
+        result: Arc<Mutex<Option<HostKeyCheckResult>>>,
+    ) {
+        self.known_hosts_path = Some(path.clone());
+        self.host_key_result = result.clone();
+        if let Some(jump) = self.jump.as_mut() {
+            jump.bind_session_context(path, result);
         }
     }
 }
@@ -150,6 +172,7 @@ pub enum SftpCommand {
         id: u64,
         remote: String,
         local: PathBuf,
+        download_root: PathBuf,
     },
     Cancel {
         id: u64,
@@ -224,7 +247,10 @@ impl Drop for ActiveChannelGuard {
         if let Ok(mut n) = self.active_channels.lock() {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                self.channel_closed.notify_waiters();
+                // `notify_one` stores a permit when no waiter is registered yet, so the
+                // last channel closing between `run_session`'s check and `notified().await`
+                // cannot lose the wakeup and leak the runtime.
+                self.channel_closed.notify_one();
             }
         }
     }
@@ -364,10 +390,13 @@ impl SshSessionHandle {
         let _ = self.sftp_tx.send(SftpCommand::Upload { id, local, remote });
     }
 
-    pub fn sftp_download(&self, id: u64, remote: String, local: PathBuf) {
-        let _ = self
-            .sftp_tx
-            .send(SftpCommand::Download { id, remote, local });
+    pub fn sftp_download(&self, id: u64, remote: String, local: PathBuf, download_root: PathBuf) {
+        let _ = self.sftp_tx.send(SftpCommand::Download {
+            id,
+            remote,
+            local,
+            download_root,
+        });
     }
 
     pub fn sftp_cancel(&self, id: u64) {
@@ -405,8 +434,13 @@ impl client::Handler for SshClientHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let Some((_algorithm, _base64_key, raw)) = server_key_parts(server_public_key) else {
-            // Cannot extract key parts (e.g. certificate); accept to avoid breaking connections.
-            return Ok(true);
+            // Certificates are not verifiable against known_hosts here; fail closed.
+            let _ = self.check_result.lock().map(|mut r| {
+                *r = Some(HostKeyCheckResult::RejectedUnknown {
+                    fingerprint: "unsupported-certificate".to_string(),
+                })
+            });
+            return Ok(false);
         };
         let fingerprint = key_fingerprint(&raw);
         let host_port = self.host_port.clone();
@@ -456,7 +490,11 @@ where
 }
 
 /// Spawns a dedicated Tokio runtime thread for this SSH session and returns channel endpoints.
-pub fn spawn_ssh(target: SshTarget) -> SshSessionHandle {
+pub fn spawn_ssh(mut target: SshTarget) -> SshSessionHandle {
+    target.bind_session_context(
+        KnownHosts::default_store().path().clone(),
+        Arc::new(Mutex::new(None)),
+    );
     let cloner_slot: SessionClonerSlot = Arc::new(Mutex::new(None));
     let parts = make_session_parts(cloner_slot.clone());
     let wake_cb = parts.handle.wake_cb.clone();
@@ -498,10 +536,14 @@ pub fn spawn_ssh(target: SshTarget) -> SshSessionHandle {
 /// Runs a short background connect+auth check without opening a shell. Result is sent to `result_tx`
 /// and the optional `wake_cb` is invoked so the UI repaints. Never blocks the caller.
 pub fn spawn_connection_test(
-    target: SshTarget,
+    mut target: SshTarget,
     result_tx: std::sync::mpsc::Sender<Result<(), String>>,
     wake_cb: WakeCallback,
 ) {
+    target.bind_session_context(
+        KnownHosts::default_store().path().clone(),
+        Arc::new(Mutex::new(None)),
+    );
     std::thread::Builder::new()
         .name("zzzterm-ssh-test".to_string())
         .spawn(move || {
@@ -561,10 +603,13 @@ async fn open_client(
     String,
 > {
     let addr = format!("{}:{}", target.host, target.port);
-    let check_result = Arc::new(Mutex::new(None));
+    let check_result = target.host_key_result.clone();
     let handler = SshClientHandler {
         known_hosts: Some(Arc::new(KnownHosts::new(
-            KnownHosts::default_store().path().clone(),
+            target
+                .known_hosts_path
+                .clone()
+                .unwrap_or_else(|| KnownHosts::default_store().path().clone()),
             target.host_key_policy,
         ))),
         check_result: check_result.clone(),
@@ -591,11 +636,39 @@ async fn open_client(
 /// Connects to `proxy` (socks5://host:port or http://host:port) and tunnels a connection to
 /// `target_host:target_port`. Returns a `tokio::net::TcpStream` that is already connected
 /// through the proxy (the proxy has done the CONNECT/SOCKS5 handshake).
+/// Rejects CR/LF, whitespace and control characters in a hostname forwarded to a proxy,
+/// preventing HTTP CONNECT request/header injection.
+fn validate_tunnel_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 255 {
+        return Err(format!("invalid proxy target host: {host}"));
+    }
+    let inner = if let Some(rest) = host.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| format!("invalid proxy target host: {host}"))?;
+        if !rest[end + 1..].is_empty() {
+            return Err(format!("invalid proxy target host: {host}"));
+        }
+        &rest[..end]
+    } else {
+        host
+    };
+    if inner.is_empty()
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return Err(format!("invalid proxy target host: {host}"));
+    }
+    Ok(())
+}
+
 async fn connect_through_proxy(
     proxy: &str,
     target_host: &str,
     target_port: u16,
 ) -> Result<tokio::net::TcpStream, String> {
+    validate_tunnel_host(target_host)?;
     let (proxy_scheme, proxy_host_port) = if let Some(rest) = proxy.strip_prefix("socks5://") {
         ("socks5", rest)
     } else if let Some(rest) = proxy.strip_prefix("http://") {
@@ -605,15 +678,19 @@ async fn connect_through_proxy(
             "unsupported proxy scheme: {proxy} (use socks5:// or http://)"
         ));
     };
-    let proxy_stream = tokio::net::TcpStream::connect(proxy_host_port)
-        .await
-        .map_err(|e| format!("connect proxy {proxy_host_port}: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let proxy_stream = tokio::net::TcpStream::connect(proxy_host_port)
+            .await
+            .map_err(|e| format!("connect proxy {proxy_host_port}: {e}"))?;
 
-    match proxy_scheme {
-        "socks5" => socks5_handshake(proxy_stream, target_host, target_port).await,
-        "http" => http_connect_handshake(proxy_stream, target_host, target_port).await,
-        _ => Err(format!("unsupported proxy scheme: {proxy_scheme}")),
-    }
+        match proxy_scheme {
+            "socks5" => socks5_handshake(proxy_stream, target_host, target_port).await,
+            "http" => http_connect_handshake(proxy_stream, target_host, target_port).await,
+            _ => Err(format!("unsupported proxy scheme: {proxy_scheme}")),
+        }
+    })
+    .await
+    .map_err(|_| format!("proxy {proxy_host_port} handshake timed out after 15s"))?
 }
 
 /// Performs a SOCKS5 handshake (no authentication) and returns the tunnelled stream.
@@ -661,13 +738,11 @@ async fn socks5_handshake(
     if resp[0] != 0x05 || resp[1] != 0x00 {
         return Err(format!("socks5 connect rejected: {:02x?}", resp));
     }
-    // Skip the bound address (ATYP + addr + port)
+    // Skip the bound address (ATYP + addr + 2-byte BND.PORT)
     let atyp = resp[3];
     let skip = match atyp {
-        0x01 => 4, // IPv4
+        0x01 => 6, // IPv4 (4 bytes addr + 2 bytes port)
         0x03 => {
-            // Need to read length byte first; we already consumed 4 bytes but ATYP was the 4th.
-            // We need to read the length byte then skip length+2.
             let mut len_buf = [0u8; 1];
             stream
                 .read_exact(&mut len_buf)
@@ -675,7 +750,7 @@ async fn socks5_handshake(
                 .map_err(|e| e.to_string())?;
             len_buf[0] as usize + 2
         }
-        0x04 => 16, // IPv6
+        0x04 => 18, // IPv6 (16 bytes addr + 2 bytes port)
         _ => return Err(format!("socks5 unexpected ATYP: {atyp:02x}")),
     };
     let mut skip_buf = vec![0u8; skip];
@@ -703,16 +778,17 @@ async fn http_connect_handshake(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Read response until we see \r\n\r\n
+    // Read one byte at a time so the SSH banner arriving with the CONNECT response
+    // is never consumed and discarded along with the headers.
     let mut buf = Vec::new();
-    let mut temp = [0u8; 512];
+    let mut byte = [0u8; 1];
     loop {
-        let n = stream.read(&mut temp).await.map_err(|e| e.to_string())?;
+        let n = stream.read(&mut byte).await.map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("proxy closed connection during CONNECT".to_string());
         }
-        buf.extend_from_slice(&temp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
             break;
         }
         if buf.len() > 64 * 1024 {
@@ -721,7 +797,7 @@ async fn http_connect_handshake(
     }
     let head = String::from_utf8_lossy(&buf);
     let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
+    if !(status_line.starts_with("HTTP/1.0 200") || status_line.starts_with("HTTP/1.1 200")) {
         return Err(format!("HTTP CONNECT failed: {status_line}"));
     }
 
@@ -742,10 +818,13 @@ async fn open_client_via_stream<R>(
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let check_result = Arc::new(Mutex::new(None));
+    let check_result = target.host_key_result.clone();
     let handler = SshClientHandler {
         known_hosts: Some(Arc::new(KnownHosts::new(
-            KnownHosts::default_store().path().clone(),
+            target
+                .known_hosts_path
+                .clone()
+                .unwrap_or_else(|| KnownHosts::default_store().path().clone()),
             target.host_key_policy,
         ))),
         check_result: check_result.clone(),
@@ -1158,9 +1237,11 @@ async fn authenticate_terminal_on(
                 emit_auth_text(event_tx, "Permission denied (publickey).\r\n", wake_cb);
             }
         }
-        SshAuth::Agent if auth_agent(handle, &target.username).await.unwrap_or(false) => {
-            return Ok(());
-        }
+        SshAuth::Agent => match auth_agent(handle, &target.username).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => emit_auth_text(event_tx, format!("ssh-agent: {e}\r\n"), wake_cb),
+        },
         _ => {}
     }
 
@@ -1234,6 +1315,7 @@ async fn authenticate_terminal_on(
                 let mut rounds = 0u8;
                 let mut empty_rounds = 0u8;
                 let mut ki_prompted = false;
+                let mut aborted = false;
                 loop {
                     match response {
                         KeyboardInteractiveAuthResponse::Success => return Ok(()),
@@ -1266,7 +1348,22 @@ async fn authenticate_terminal_on(
                         } => {
                             rounds += 1;
                             if rounds > 24 || empty_rounds > 6 {
-                                break;
+                                if aborted {
+                                    return Err("too many keyboard-interactive rounds".to_string());
+                                }
+                                // Answer with an empty response so the server's pending
+                                // USERAUTH_INFO_REQUEST is completed instead of desynchronizing.
+                                emit_auth_text(
+                                    event_tx,
+                                    "Keyboard-interactive round limit reached.\r\n",
+                                    wake_cb,
+                                );
+                                aborted = true;
+                                response = handle
+                                    .authenticate_keyboard_interactive_respond(vec![])
+                                    .await
+                                    .map_err(|e| format!("keyboard-interactive respond: {e}"))?;
+                                continue;
                             }
                             let mut header = String::new();
                             if !name.is_empty() || !instructions.is_empty() {
@@ -1441,6 +1538,15 @@ async fn run_session(
 ) {
     // Bastion sessions are shared via Arc so cloned shell channels also keep the tunnel alive.
     let mut jump_handles: Vec<client::Handle<SshClientHandler>> = Vec::new();
+    // Emit the host-key check result in both success and failure paths so a rejected
+    // (mismatched/unknown/certificate) key is surfaced with its fingerprint and saved keys.
+    let emit_host_key_result = || {
+        if let Ok(mut slot) = target.host_key_result.lock()
+            && let Some(result) = slot.take()
+        {
+            emit(event_tx, TransportEvent::HostKey(result), wake_cb);
+        }
+    };
     let handle = match open_authenticated_terminal(
         &target,
         &mut cmd_rx,
@@ -1451,15 +1557,12 @@ async fn run_session(
     )
     .await
     {
-        Ok((h, check_result)) => {
-            // Emit host key check result after a successful SSH handshake so the UI can
-            // show a fingerprint toast when a key was newly accepted or warn on mismatch.
-            if let Some(result) = check_result.lock().unwrap().take() {
-                emit(event_tx, TransportEvent::HostKey(result), wake_cb);
-            }
+        Ok((h, _check_result)) => {
+            emit_host_key_result();
             h
         }
         Err(e) => {
+            emit_host_key_result();
             if e.contains("取消") || e.contains("会话已关闭") {
                 emit(event_tx, TransportEvent::Disconnected(e), wake_cb);
             } else {
@@ -2018,20 +2121,47 @@ enum XferEnd {
     Failed(String),
 }
 
+/// Lexically normalizes `..` and `.` components and checks whether `target` stays inside `root`.
+fn path_within_root(root: &std::path::Path, target: &std::path::Path) -> bool {
+    use std::path::Component;
+    let normalize = |p: &std::path::Path| -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    let root = normalize(root);
+    let target = normalize(target);
+    target.starts_with(&root)
+}
+
 async fn list_dir_entries(sftp: &SftpSession, path: &str) -> Result<Vec<SftpEntry>, String> {
     let rd = sftp
         .read_dir(path.to_string())
         .await
         .map_err(|e| e.to_string())?;
     let mut out: Vec<SftpEntry> = rd
-        .map(|e| {
+        .filter_map(|e| {
+            let name = e.file_name().to_string();
+            // A remote server must never be able to inject path separators or `..` into
+            // local download paths or remote join operations.
+            if !crate::model::valid_sftp_name(&name) {
+                return None;
+            }
             let meta = e.metadata();
-            SftpEntry {
-                name: e.file_name().to_string(),
+            Some(SftpEntry {
+                name,
                 is_dir: meta.is_dir() || e.file_type().is_dir(),
                 size: meta.size,
                 mtime: meta.mtime,
-            }
+            })
         })
         .collect();
     out.sort_by(|a, b| {
@@ -2153,7 +2283,12 @@ async fn run_sftp_subsystem(
                     }
                 });
             }
-            SftpCommand::Download { id, remote, local } => {
+            SftpCommand::Download {
+                id,
+                remote,
+                local,
+                download_root,
+            } => {
                 let sftp = sftp.clone();
                 let tx = event_tx.clone();
                 let wake = wake_cb.clone();
@@ -2163,8 +2298,14 @@ async fn run_sftp_subsystem(
                     map.insert(id, cancel_tx);
                 }
                 tokio::spawn(async move {
-                    let outcome =
-                        download_file(&sftp, &remote, &local, cancel_rx, id, &tx, &wake).await;
+                    let outcome = if !path_within_root(&download_root, &local) {
+                        XferEnd::Failed(format!(
+                            "download path escapes download directory: {}",
+                            local.display()
+                        ))
+                    } else {
+                        download_file(&sftp, &remote, &local, cancel_rx, id, &tx, &wake).await
+                    };
                     if let Ok(mut map) = cancels.lock() {
                         map.remove(&id);
                     }
@@ -2521,5 +2662,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("取消"), "Ctrl+C must cancel prompt: {err}");
+    }
+
+    #[test]
+    fn proxy_target_host_rejects_crlf_and_whitespace() {
+        assert!(validate_tunnel_host("example.com").is_ok());
+        assert!(validate_tunnel_host("127.0.0.1").is_ok());
+        assert!(validate_tunnel_host("[::1]").is_ok());
+        assert!(validate_tunnel_host("example.com\r\nX-Injected: 1").is_err());
+        assert!(validate_tunnel_host("example.com HTTP/1.1").is_err());
+        assert!(validate_tunnel_host("").is_err());
+    }
+
+    #[test]
+    fn download_path_must_stay_inside_root() {
+        let root = std::path::Path::new("/tmp/downloads");
+        assert!(path_within_root(root, &root.join("a.txt")));
+        assert!(!path_within_root(root, &root.join("../escape.txt")));
+        assert!(!path_within_root(root, std::path::Path::new("/etc/passwd")));
     }
 }

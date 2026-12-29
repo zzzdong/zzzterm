@@ -27,7 +27,6 @@ use zzzterm::headless::{element_tree_lines, render_cpu_png};
 use zzzterm::model::{
     AppState, AuthMethod, ConnectionStatus, HostStatus, JumpHostConfig, parse_jump_spec,
 };
-use zzzterm::ui;
 
 use common::{
     frame_tick, isolate_config, out_dir, screen_text, type_line_in_terminal as type_line,
@@ -511,7 +510,7 @@ fn mfa_otp_and_jumpserver_interactive_auth() {
     let servers = spawn_test_servers();
     isolate_config("mfa-e2e");
 
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     // ---- Case 1: password partial_success -> 0-prompt KI banner -> OTP -> wrong OTP retry -> success ----
@@ -705,7 +704,7 @@ fn proxyjump_interactive_bastion_password_then_target_password_and_otp() {
     let servers = spawn_test_servers();
     isolate_config("jump-e2e");
 
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     let jump_id = 960u64;
@@ -889,7 +888,7 @@ fn jump_spec_parser_and_new_connection_form_fields() {
 #[test]
 fn new_connection_window_renders_jump_fields_and_validates_spec() {
     isolate_config("jump-ui");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         s.new_conn = Some(zzzterm::model::NewConnectionForm::new());

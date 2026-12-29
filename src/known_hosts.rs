@@ -74,9 +74,10 @@ impl KnownHosts {
     /// - Unknown: no key for this host -> Added (Accept/Ask) or RejectedUnknown (Strict)
     pub fn check(&self, host: &str, port: u16, key: &PublicKeyOrCertificate) -> HostKeyCheckResult {
         let Some((fingerprint, ssh_pk)) = key_parts(key) else {
-            // Cannot extract key parts (e.g. certificate); accept to avoid breaking connections.
-            return HostKeyCheckResult::Accepted {
-                fingerprint: "unknown".to_string(),
+            // Certificates cannot be verified against known_hosts entries here; fail closed
+            // rather than accepting an unverified host key (MITM protection).
+            return HostKeyCheckResult::RejectedUnknown {
+                fingerprint: "unsupported-certificate".to_string(),
             };
         };
 
@@ -87,7 +88,10 @@ impl KnownHosts {
                 match self.policy {
                     HostKeyPolicy::Strict => HostKeyCheckResult::RejectedUnknown { fingerprint },
                     HostKeyPolicy::Accept | HostKeyPolicy::Ask => {
-                        let _ = learn(host, port, &self.path, key);
+                        // Never report a key as learned if it could not be persisted.
+                        if learn(host, port, &self.path, key).is_err() {
+                            return HostKeyCheckResult::RejectedUnknown { fingerprint };
+                        }
                         HostKeyCheckResult::Added { fingerprint }
                     }
                 }
@@ -101,14 +105,9 @@ impl KnownHosts {
                 }
             }
             Err(_) => {
-                // Other error (e.g. file not found). Treat as unknown.
-                match self.policy {
-                    HostKeyPolicy::Strict => HostKeyCheckResult::RejectedUnknown { fingerprint },
-                    HostKeyPolicy::Accept | HostKeyPolicy::Ask => {
-                        let _ = learn(host, port, &self.path, key);
-                        HostKeyCheckResult::Added { fingerprint }
-                    }
-                }
+                // Parse/IO error on an existing known_hosts file: failing open here would
+                // let a corrupted line bypass the stored key and learn a rogue key.
+                HostKeyCheckResult::RejectedUnknown { fingerprint }
             }
         }
     }
@@ -210,18 +209,31 @@ fn saved_host_keys(host: &str, port: u16, path: &std::path::Path) -> Vec<String>
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let mut parts: Vec<&str> = line.split_whitespace().collect();
+        // Skip @cert-authority / @revoked markers before the hosts field.
+        if parts.first().is_some_and(|p| p.starts_with('@')) {
+            parts.remove(0);
+        }
         if parts.len() < 2 {
             continue;
         }
+        // Match any comma-separated pattern.
         let hosts_field = parts[0];
         let host_with_port = format!("{host}:{port}");
-        if hosts_field == host_port
-            || hosts_field == host
-            || hosts_field == host_with_port
-            || hosts_field == format!("[{host}]:{port}")
-            || hosts_field == "*"
-        {
+        let bracketed = format!("[{host}]:{port}");
+        let matches = hosts_field.split(',').any(|pattern| {
+            if pattern.starts_with('|') {
+                // Hashed hostnames cannot be matched without HMAC-SHA1.
+                return false;
+            }
+            pattern == host_port
+                || pattern == host
+                || pattern == host_with_port
+                || pattern == bracketed
+                || pattern == "*"
+                || (pattern.starts_with("*.") && host.ends_with(&pattern[1..]))
+        });
+        if matches {
             // Standard format is `<pattern> <algorithm> <base64>`; also tolerate
             // two-field `<pattern> <base64>` lines for mismatch reporting.
             let b64 = if parts.len() >= 3 { parts[2] } else { parts[1] };
@@ -421,6 +433,54 @@ AAAEAKmKt0H57jc/TAWmDqxe8skk7UhgbU9+qNv8cBD5bws8y9aW0IbzoMTbQgCGelwRXl\n\
             strict.check("example.com", 22, &key1),
             HostKeyCheckResult::Accepted { fingerprint: fp1 }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_known_hosts_fails_closed_instead_of_learning() {
+        use russh::keys::{PrivateKey, PublicKey, PublicKeyOrCertificate};
+
+        const KEY1: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/gAAAJBmUfhGZlH4\n\
+RgAAAAtzc2gtZWQyNTUxOQAAACAAeXU8dv8WQzvcbd3VceB0c1/KjXtRC6M7f2TIxQwm/g\n\
+AAAEAl/d4m5TzFyxih+WRevaqj2UG4v2a2XVNrgd8yy3sbZgB5dTx2/xZDO9xt3dVx4HRz\n\
+X8qNe1ELozt/ZMjFDCb+AAAACE1vQE1vLVBDAQIDBAU=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+        let dir = std::env::temp_dir().join(format!("zzzterm-kh-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        std::fs::write(&path, "example.com ssh-ed25519 !!!not-valid-base64!!!\n").unwrap();
+        let pk = PrivateKey::from_openssh(KEY1).unwrap().public_key().clone();
+        let pk = PublicKey::new(pk.key_data().clone(), "");
+        let key = PublicKeyOrCertificate::from(pk);
+        let accept = KnownHosts::new(path.clone(), HostKeyPolicy::Accept);
+        assert!(matches!(
+            accept.check("example.com", 22, &key),
+            HostKeyCheckResult::RejectedUnknown { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_host_keys_matches_comma_and_wildcard_patterns() {
+        let dir = std::env::temp_dir().join(format!("zzzterm-kh-patterns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        let b64 = base64_encode(&[0xab, 0xcd, 0xef, 0x01]);
+        std::fs::write(
+            &path,
+            format!(
+                "@cert-authority other.invalid,*.example.com ssh-ed25519 {b64}\n\
+                 @revoked other.invalid ssh-ed25519 {b64}\n"
+            ),
+        )
+        .unwrap();
+        let saved = saved_host_keys("host.example.com", 22, &path);
+        assert_eq!(saved, vec!["ab:cd:ef:01"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

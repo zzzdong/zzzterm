@@ -152,18 +152,22 @@ fn on_menu_choose(s: &mut AppState, id: &str, tx: &mut Tx) {
                 s.clear_active_search();
                 s.search_open = true;
                 s.search_edit = rune::TextEdit::new("");
+                tx.focus_when_shown("terminal-search-input", true);
             }
         }
         "toggle-statusbar" => {
             s.settings.show_status_bar = !s.settings.show_status_bar;
+            let _ = s.settings.persist();
         }
         "theme-dark" => {
             s.settings.theme = theme::ThemeMode::Dark;
             s.sync_appearance();
+            let _ = s.settings.persist();
         }
         "theme-light" => {
             s.settings.theme = theme::ThemeMode::Light;
             s.sync_appearance();
+            let _ = s.settings.persist();
         }
         "palette" => {
             if !s.palette.is_open() {
@@ -446,10 +450,16 @@ fn host_item(
                             s.open_edit_connection(id);
                         }
                         Some("host-disconnect") => {
-                            // Close any open tab for this host
-                            if let Some(host) = s.main.hosts.iter().find(|h| h.id == id)
-                                && let Some(tab_id) = host.open_tab
-                            {
+                            // Close all tabs belonging to this host, including tabs orphaned
+                            // when the same host was opened more than once.
+                            let tab_ids: Vec<_> = s
+                                .main
+                                .tabs
+                                .iter()
+                                .filter(|t| t.host_id == Some(id))
+                                .map(|t| t.id)
+                                .collect();
+                            for tab_id in tab_ids {
                                 s.close_tab(tab_id);
                             }
                             let h = s.main.hosts.iter_mut().find(|h| h.id == id);

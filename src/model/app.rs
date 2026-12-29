@@ -60,6 +60,10 @@ pub struct AppState {
     /// Terminal search overlay state.
     pub search_open: bool,
     pub search_edit: TextEdit,
+    /// Active tab when the search overlay was opened; used to reset it on tab switches.
+    search_tab: Option<TabId>,
+    /// Cached local shell discovery results (avoid PATH scans on every UI frame).
+    pub local_shells: Vec<(String, String)>,
     /// Last measured terminal viewport size in character cells; applied to all open tabs.
     pub term_viewport_cells: (u16, u16),
     pub now: f64,
@@ -83,8 +87,8 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Initial state: restores the persisted workspace when available, otherwise seeds
-    /// the demo hosts/folders so the first-run window is not empty.
+    /// Initial state: restores the persisted workspace when available, otherwise
+    /// starts with an empty workspace.
     pub fn new() -> Self {
         let settings = SettingsState::load();
         let (hosts, folders, next_host_id, next_folder_id) = match crate::store::load_workspace() {
@@ -95,7 +99,7 @@ impl AppState {
                 }
                 (ws.hosts, ws.folders, ws.next_host_id, ws.next_folder_id)
             }
-            None => (Self::seed_hosts(), Self::seed_folders(), 100, 1002),
+            None => (Vec::new(), Vec::new(), 1, 1),
         };
         let mut main = MainState {
             hosts,
@@ -138,6 +142,8 @@ impl AppState {
             next_tab_id: 1,
             next_transfer_id: 1,
             waker_slot: Arc::new(Mutex::new(None)),
+            search_tab: None,
+            local_shells: crate::local_shell::LocalShell::discover_shells(),
             last_session_sig: String::new(),
         };
         if state.settings.restore_session {
@@ -226,124 +232,6 @@ impl AppState {
         if crate::store::save_session(&data).is_ok() {
             self.last_session_sig = encoded;
         }
-    }
-
-    pub fn seed_hosts() -> Vec<HostEntry> {
-        vec![
-            HostEntry {
-                id: 1,
-                name: "prod-web-01".into(),
-                host: "10.0.12.21".into(),
-                port: 22,
-                username: "deploy".into(),
-                auth: AuthMethod::PrivateKey,
-                password: String::new(),
-                key_path: format!(
-                    "{}/.ssh/id_ed25519",
-                    std::env::var("HOME").unwrap_or_default()
-                ),
-                key_passphrase: String::new(),
-                favorite: true,
-                recent: false,
-                status: HostStatus::Disconnected,
-                open_tab: None,
-                folder_id: None,
-                jump: None,
-                keepalive: true,
-                accept_unknown_host: true,
-                startup_command: String::new(),
-                last_used: 0,
-                proxy: None,
-                port_forwards: Vec::new(),
-            },
-            HostEntry {
-                id: 2,
-                name: "gpu-box".into(),
-                host: "192.168.1.80".into(),
-                port: 22,
-                username: "alex".into(),
-                auth: AuthMethod::Agent,
-                password: String::new(),
-                key_path: String::new(),
-                key_passphrase: String::new(),
-                favorite: true,
-                recent: false,
-                status: HostStatus::Disconnected,
-                open_tab: None,
-                folder_id: None,
-                jump: None,
-                keepalive: true,
-                accept_unknown_host: true,
-                startup_command: String::new(),
-                last_used: 0,
-                proxy: None,
-                port_forwards: Vec::new(),
-            },
-            HostEntry {
-                id: 3,
-                name: "local-sshd (test)".into(),
-                host: "127.0.0.1".into(),
-                port: 12222,
-                username: "alex".into(),
-                auth: AuthMethod::PrivateKey,
-                password: String::new(),
-                key_path: "/tmp/zzzterm-sshd/client_key".into(),
-                key_passphrase: String::new(),
-                favorite: false,
-                recent: true,
-                status: HostStatus::Disconnected,
-                open_tab: None,
-                folder_id: None,
-                jump: None,
-                keepalive: true,
-                accept_unknown_host: true,
-                startup_command: String::new(),
-                last_used: 0,
-                proxy: None,
-                port_forwards: Vec::new(),
-            },
-            HostEntry {
-                id: 4,
-                name: "staging-db".into(),
-                host: "172.16.4.9".into(),
-                port: 22,
-                username: "root".into(),
-                auth: AuthMethod::Password,
-                password: String::new(),
-                key_path: String::new(),
-                key_passphrase: String::new(),
-                favorite: false,
-                recent: true,
-                status: HostStatus::Disconnected,
-                open_tab: None,
-                folder_id: None,
-                jump: None,
-                keepalive: true,
-                accept_unknown_host: true,
-                startup_command: String::new(),
-                last_used: 0,
-                proxy: None,
-                port_forwards: Vec::new(),
-            },
-        ]
-    }
-
-    /// Seed default folders for the sidebar tree.
-    pub fn seed_folders() -> Vec<FolderEntry> {
-        vec![
-            FolderEntry {
-                id: 1000,
-                name: "生产环境".into(),
-                parent_id: None,
-                expanded: true,
-            },
-            FolderEntry {
-                id: 1001,
-                name: "开发环境".into(),
-                parent_id: None,
-                expanded: true,
-            },
-        ]
     }
 
     /// Returns hosts assigned to a given folder (None = root level).
@@ -569,6 +457,8 @@ impl AppState {
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            known_hosts_path: None,
+            host_key_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         let username_host = format!("{}@{}", parsed.username, parsed.host);
         let title = username_host.clone();
@@ -609,6 +499,29 @@ impl AppState {
         };
         let host_id = tab.host_id;
         let was_split = tab.split || tab.pending_split;
+        // Abort in-flight transfers bound to the old session before replacing the handle;
+        // otherwise their queue entries would never receive a completion event.
+        {
+            let old_term = self.main.tabs.iter().find(|t| t.id == tab_id);
+            if let Some(old) = old_term {
+                old.term.disconnect();
+                if let Some(right) = &old.term_right {
+                    right.disconnect();
+                }
+            }
+        }
+        for item in &mut self.main.transfers {
+            if item.tab_id == tab_id
+                && matches!(
+                    item.status,
+                    TransferStatus::Running | TransferStatus::Queued
+                )
+            {
+                item.status = TransferStatus::Failed("会话已重连".into());
+                item.speed.clear();
+                item.eta = "失败".into();
+            }
+        }
         if let Some(hid) = host_id {
             if let Some(h) = self.main.hosts.iter_mut().find(|h| h.id == hid) {
                 h.status = HostStatus::Connecting;
@@ -759,6 +672,7 @@ impl AppState {
         }
         self.palette.close();
         self.settings_open = true;
+        self.local_shells = crate::local_shell::LocalShell::discover_shells();
         // Initialize edit fields with current values
         self.settings.font_size_edit = TextEdit::new(format!("{:.1}", self.settings.font_size));
         self.settings.scrollback_edit = TextEdit::new(self.settings.scrollback_lines.to_string());
@@ -779,6 +693,9 @@ impl AppState {
         };
         let tab = self.main.tabs.remove(pos);
         tab.term.disconnect();
+        if let Some(right) = &tab.term_right {
+            right.disconnect();
+        }
         for item in &mut self.main.transfers {
             if item.tab_id == id
                 && matches!(
@@ -1284,13 +1201,24 @@ impl AppState {
         let (cols, lines) = self.term_viewport_cells;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut term = TermHandle::local_shell(
+        let config = crate::vt::VtTermConfig::new(
             cols,
             lines,
-            palette.text,
-            palette.bg,
             &self.settings.font_family,
             self.settings.scrollback_lines,
+            palette.text,
+            palette.bg,
+        );
+        let waker = self
+            .waker_slot
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        let mut term = TermHandle::local_shell(
+            config,
+            (!self.settings.local_shell_command.is_empty())
+                .then_some(self.settings.local_shell_command.as_str()),
+            waker,
         )?;
         apply_term_style(&mut term, &self.settings, &palette);
         let username_host = "local".to_string();
@@ -1873,6 +1801,7 @@ impl AppState {
 
     pub fn save_new_connection(&mut self, connect: bool) -> bool {
         let editing = self.new_conn.as_ref().and_then(|f| f.editing);
+        let save_to_keychain = self.new_conn.as_ref().is_some_and(|f| f.save_to_keychain);
         let Some(host) = self.validate_and_build_host() else {
             return false;
         };
@@ -1904,9 +1833,39 @@ impl AppState {
             form.mark_saved();
         }
         self.new_conn = None;
-        self.persist_workspace_quiet();
+        // Connect using the in-memory credentials while they are still available,
+        // then strip secrets before persisting when the checkbox is unchecked.
         if connect {
             self.connect_host(host_id);
+        }
+        // Strip secrets from the persisted copy, then restore them in memory for the
+        // current session so the user does not have to retype them immediately.
+        let in_memory_secrets = if !save_to_keychain
+            && let Some(host) = self.main.hosts.iter_mut().find(|h| h.id == host_id)
+        {
+            let secrets = (
+                host.password.clone(),
+                host.key_passphrase.clone(),
+                host.jump.as_ref().map(|j| j.password.clone()),
+            );
+            host.password.clear();
+            host.key_passphrase.clear();
+            if let Some(jump) = host.jump.as_mut() {
+                jump.password.clear();
+            }
+            Some(secrets)
+        } else {
+            None
+        };
+        self.persist_workspace_quiet();
+        if let Some((pw, passphrase, jump_pw)) = in_memory_secrets
+            && let Some(host) = self.main.hosts.iter_mut().find(|h| h.id == host_id)
+        {
+            host.password = pw;
+            host.key_passphrase = passphrase;
+            if let Some((jump, jpw)) = host.jump.as_mut().zip(jump_pw) {
+                jump.password = jpw;
+            }
         }
         true
     }
@@ -2313,6 +2272,27 @@ impl AppState {
             eta: "排队中".into(),
             status: TransferStatus::Queued,
         });
+        // Bound transfer history so long sessions do not accumulate unbounded UI rows.
+        const MAX_TRANSFER_HISTORY: usize = 64;
+        if self.main.transfers.len() > MAX_TRANSFER_HISTORY {
+            let excess = self.main.transfers.len() - MAX_TRANSFER_HISTORY;
+            let mut removed = 0;
+            self.main.transfers.retain(|t| {
+                if removed < excess
+                    && matches!(
+                        t.status,
+                        TransferStatus::Done
+                            | TransferStatus::Cancelled
+                            | TransferStatus::Failed(_)
+                    )
+                {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.dispatch_sftp_transfers(tab_id);
     }
 
@@ -2375,6 +2355,7 @@ impl AppState {
                     id,
                     remote: item.remote.clone(),
                     local: item.local.clone(),
+                    download_root: std::path::PathBuf::from(&self.main.sftp.download_dir),
                 }
             };
             match tx.send(cmd) {
@@ -2920,6 +2901,18 @@ impl AppState {
     pub fn pump(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.now = now;
         let mut changed = false;
+        // Global search overlay belongs to one tab; reset it when the active tab changes.
+        if self.search_open {
+            if self.search_tab != self.main.active_tab {
+                self.search_open = false;
+                self.search_edit = TextEdit::new("");
+                self.clear_active_search();
+                self.search_tab = None;
+                changed = true;
+            }
+        } else {
+            self.search_tab = self.main.active_tab;
+        }
         // Rune only commits a view when poll returns true, so blink phases must
         // both arm a wake and report the state flip here.
         let blink_on = self.cursor_blink_on();
@@ -2953,8 +2946,9 @@ impl AppState {
                 changed = true;
                 pane_output = true;
             }
-            // Scan terminal output for trigger matches.
-            if !tab.term.text_lines.is_empty() {
+            // Scan terminal output for trigger matches only when new output arrived
+            // and at least one trigger is configured (avoids per-poll whole-screen joins).
+            if pane_output && !tab.triggers.is_empty() && !tab.term.text_lines.is_empty() {
                 let text = tab.term.text_lines.join("\n");
                 let trigger_result = tab.triggers.scan(&text);
                 if !trigger_result.send_input.is_empty() {
@@ -3384,7 +3378,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         SettingsState::set_config_dir_override(Some(dir));
-        AppState::new()
+        let mut s = AppState::new();
+        // Unit-test fixture: production startup begins with an empty workspace.
+        s.main.hosts.push(HostEntry {
+            id: 4,
+            name: "test-host".into(),
+            host: "192.0.2.1".into(),
+            ..HostEntry::default()
+        });
+        s.main.folders.push(FolderEntry {
+            id: 1000,
+            name: "test-folder".into(),
+            parent_id: None,
+            expanded: true,
+        });
+        s.next_host_id = 100;
+        s.main.next_folder_id = 1002;
+        s
     }
 
     #[test]
@@ -3440,6 +3450,41 @@ mod tests {
         assert_eq!(h2.folder_id, Some(1000));
         assert_eq!(h2.startup_command, "tmux");
         assert!(!h2.accept_unknown_host);
+    }
+
+    #[test]
+    fn unchecked_save_to_keychain_does_not_persist_secrets() {
+        let mut s = fresh_state("keychain-opt-out");
+        s.open_new_connection();
+        {
+            let f = s.new_conn.as_mut().unwrap();
+            f.name = TextEdit::new("secret-host");
+            f.host = TextEdit::new("192.0.2.9");
+            f.username = TextEdit::new("ops");
+            f.password = TextEdit::new("super-secret");
+            f.save_to_keychain = false;
+        }
+        assert!(s.save_new_connection(false));
+        let h = s
+            .main
+            .hosts
+            .iter()
+            .find(|h| h.name == "secret-host")
+            .unwrap();
+        assert_eq!(h.password, "super-secret", "in-memory credential is usable");
+        let reloaded = AppState::new();
+        let h2 = reloaded
+            .main
+            .hosts
+            .iter()
+            .find(|h| h.name == "secret-host")
+            .unwrap();
+        assert!(
+            h2.password.is_empty(),
+            "unchecked checkbox must not persist password"
+        );
+        let raw = std::fs::read_to_string(crate::store::workspace_path()).unwrap();
+        assert!(!raw.contains("super-secret"));
     }
 
     #[test]

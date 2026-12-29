@@ -77,12 +77,30 @@ fn palette_run(s: &mut AppState, id: &str, tx: &mut Tx) {
         match id {
             "cmd:new-connection" => s.open_new_connection(),
             "cmd:settings" => s.open_settings(),
-            "cmd:theme-light" => s.settings.theme = ThemeMode::Light,
-            "cmd:theme-dark" => s.settings.theme = ThemeMode::Dark,
-            "cmd:theme-system" => s.settings.theme = ThemeMode::System,
-            "cmd:density-compact" => s.settings.density = theme::density_from_index(0),
-            "cmd:density-standard" => s.settings.density = theme::density_from_index(1),
-            "cmd:density-workspace" => s.settings.density = theme::density_from_index(2),
+            "cmd:theme-light" => {
+                s.settings.theme = ThemeMode::Light;
+                let _ = s.settings.persist();
+            }
+            "cmd:theme-dark" => {
+                s.settings.theme = ThemeMode::Dark;
+                let _ = s.settings.persist();
+            }
+            "cmd:theme-system" => {
+                s.settings.theme = ThemeMode::System;
+                let _ = s.settings.persist();
+            }
+            "cmd:density-compact" => {
+                s.settings.density = theme::density_from_index(0);
+                let _ = s.settings.persist();
+            }
+            "cmd:density-standard" => {
+                s.settings.density = theme::density_from_index(1);
+                let _ = s.settings.persist();
+            }
+            "cmd:density-workspace" => {
+                s.settings.density = theme::density_from_index(2);
+                let _ = s.settings.persist();
+            }
             "cmd:local-shell" => {
                 if let Err(e) = s.open_local_shell_tab() {
                     s.toasts.push(
@@ -99,6 +117,7 @@ fn palette_run(s: &mut AppState, id: &str, tx: &mut Tx) {
                 s.clear_active_search();
                 s.search_open = true;
                 s.search_edit = TextEdit::new("");
+                tx.focus_when_shown("terminal-search-input", true);
             }
             "cmd:new-folder" => s.open_new_folder(None),
             "cmd:import-ssh-config" => match s.import_ssh_config() {
@@ -235,8 +254,10 @@ fn handle_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.instant();
         return true;
     }
+    // Rune reports Ctrl+1..9 as `Key::Command(c)` with `mods.ctrl` on Windows/Linux
+    // and with `mods.cmd` on macOS.
     if let Key::Command(c) = ev.key
-        && ev.mods.cmd
+        && (ev.mods.cmd || ev.mods.ctrl)
         && ('1'..='9').contains(&c)
     {
         let idx = (c as usize) - ('1' as usize);
@@ -244,8 +265,8 @@ fn handle_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.main.active_tab = Some(tab.id);
             s.terminal_focused = true;
             tx.instant();
-            return true;
         }
+        return true;
     }
     false
 }
@@ -256,6 +277,10 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
     }
     if handle_shortcut(s, ev, tx) {
         return true;
+    }
+    // While the search overlay is open, let the focused TextInput consume keys.
+    if s.search_open {
+        return false;
     }
     if s.new_conn.is_some()
         || s.settings_open
@@ -317,6 +342,7 @@ pub fn terminal_key_handler(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> boo
         s.clear_active_search();
         s.search_open = true;
         s.search_edit = TextEdit::new("");
+        tx.focus_when_shown("terminal-search-input", true);
         tx.instant();
         return true;
     }
@@ -492,7 +518,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                                 }
                                 _ => false,
                             })
-                            .build(p.k),
+                            .build(p.k)
+                            .key("terminal-search-input"),
                     )
                     .child(
                         text(format!(
@@ -544,34 +571,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     rune_kit::root(base, layer)
 }
 
-fn scene_terminal(s: &mut AppState) {
-    let id = s.open_offline_tab(
-        "local-sshd",
-        "alex@127.0.0.1:12222",
-        "\x1b[1;32malex@localhost\x1b[0m:\x1b[1;34m~\x1b[0m$ echo hello\r\necho hello\r\nhello\r\n\x1b[32m✓ SSH 连接正常 · wide char 中文测试\x1b[0m\r\n\x1b[1;32malex@localhost\x1b[0m:\x1b[1;34m~\x1b[0m$ ".as_bytes(),
-    );
-    if let Some(tab) = s.main.tabs.iter_mut().find(|t| t.id == id) {
-        tab.conn = crate::model::ConnectionStatus::Connected;
-        tab.username_host = "alex@127.0.0.1".into();
-    }
-    s.main.sftp.open = true;
-    if let Some(tab) = s.active_tab_mut() {
-        tab.sftp.cwd = "/home/alex/logs".into();
-        tab.sftp.files = vec![
-            crate::model::FileEntry {
-                kind: crate::model::FileKind::Dir,
-                name: "logs".into(),
-                meta: "目录".into(),
-            },
-            crate::model::FileEntry {
-                kind: crate::model::FileKind::File,
-                name: "app.log".into(),
-                meta: "4.2 MB".into(),
-            },
-        ];
-    }
-}
-
 fn scene_new_connection(s: &mut AppState) {
     s.open_new_connection();
 }
@@ -603,7 +602,6 @@ pub fn spec() -> AppSpec<AppState> {
         on_key: Some(app_on_key),
         scenes: &[
             ("main", |_: &mut AppState| {}),
-            ("terminal", scene_terminal),
             ("new-connection", scene_new_connection),
             ("new-connection-errors", scene_new_connection_errors),
             ("settings", scene_settings),

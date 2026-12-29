@@ -6,16 +6,18 @@ use anomaly_rune_ui::{ConfirmState, DensityProfile};
 use rune::TextEdit;
 use zzzterm::model::{AuthMethod, Section, TestStatus};
 use zzzterm::theme::ThemeMode;
-use zzzterm::ui;
 
 mod common;
 
-use common::{ctrl_cmd, isolate_config, press_event as press, rect_of, snap, type_str};
+use common::{
+    ctrl_cmd, isolate_config, press_event as press, rect_of, send_shell_cmd, snap, type_str,
+    wait_until,
+};
 
 #[test]
 fn step1_main_window_skeleton_headless() {
     isolate_config("step1");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     for key in [
@@ -102,7 +104,7 @@ fn step1_main_window_skeleton_headless() {
         s.main.host_filter.clear();
         let id = s.open_offline_tab(
             "demo",
-            "alex@demo:22",
+            "user@demo:22",
             "hello grid\r\n中文宽字符测试 ✓\r\n$ ".as_bytes(),
         );
         if let Some(t) = s.main.tabs.iter_mut().find(|t| t.id == id) {
@@ -126,7 +128,7 @@ fn step1_main_window_skeleton_headless() {
 #[test]
 fn step2_new_connection_window_headless() {
     isolate_config("step2");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     // Open with `Ctrl+T` shortcut.
@@ -185,7 +187,7 @@ fn step2_new_connection_window_headless() {
         let f = s.new_conn.as_mut().unwrap();
         f.port = TextEdit::new("70000");
         f.auth = AuthMethod::PrivateKey;
-        f.username = TextEdit::new("alex");
+        f.username = TextEdit::new("user");
         f.key_path = TextEdit::new("/nonexistent/key");
         f.validate();
     });
@@ -281,7 +283,7 @@ fn step2_new_connection_window_headless() {
 #[test]
 fn step3_settings_window_headless() {
     isolate_config("step3");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     press(&mut rt, ctrl_cmd(','));
@@ -385,7 +387,7 @@ fn step3_settings_window_headless() {
 #[test]
 fn sidebar_single_click_selects_double_click_connects() {
     isolate_config("sidebar-click-behavior");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.update(|s, _| {
         // Keep the deterministic seed order for this click-behavior test.
         s.settings.sort_by_recent = false;
@@ -463,7 +465,7 @@ fn sidebar_single_click_selects_double_click_connects() {
 #[test]
 fn terminal_cursor_blinks_when_idle() {
     isolate_config("cursor-blink");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.update(|s, _| {
         s.settings.cursor_blink = true;
         s.open_offline_tab("blink", "user@127.0.0.1:22", b"$ ");
@@ -501,7 +503,7 @@ fn terminal_cursor_blinks_when_idle() {
 #[test]
 fn terminal_caret_aligns_with_measured_text_advance() {
     isolate_config("caret-align");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.update(|s, _| {
         s.settings.cursor_blink = true;
         s.settings.font_size = 16.0;
@@ -558,7 +560,7 @@ fn terminal_caret_aligns_with_measured_text_advance() {
 #[test]
 fn terminal_mixed_cjk_and_ascii() {
     isolate_config("caret-cjk");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.update(|s, _| {
         s.settings.cursor_blink = false;
         s.settings.font_size = 16.0;
@@ -624,4 +626,41 @@ fn terminal_mixed_cjk_and_ascii() {
     assert!((cjk_cells[1].0 - 15.0 * cell_w).abs() < 0.5);
     assert!(cjk_cells.iter().all(|(_, adv)| *adv <= 2.0 * cell_w + 0.5));
     snap(&mut rt, "terminal_mixed_cjk_ascii");
+}
+
+#[test]
+fn local_shell_tab_shows_prompt_and_executes_command() {
+    isolate_config("local-shell-tab");
+    let mut rt = common::headless_with_fixtures();
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        s.open_local_shell_tab().expect("open local shell tab");
+    });
+    rt.frame(1.0 / 60.0);
+
+    // The shell must emit real terminal content, not just a blinking cursor.
+    wait_until(
+        &mut rt,
+        std::time::Duration::from_secs(10),
+        "local shell prompt",
+        |s| {
+            s.active_tab()
+                .is_some_and(|t| t.term.text_lines.iter().any(|l| !l.trim().is_empty()))
+        },
+    );
+    send_shell_cmd(&mut rt, "echo zzzterm-headless-local-ok");
+    wait_until(
+        &mut rt,
+        std::time::Duration::from_secs(10),
+        "local shell command output",
+        |s| {
+            s.active_tab().is_some_and(|t| {
+                t.term
+                    .text_lines
+                    .iter()
+                    .any(|l| l.contains("zzzterm-headless-local-ok"))
+            })
+        },
+    );
+    snap(&mut rt, "local_shell_working");
 }

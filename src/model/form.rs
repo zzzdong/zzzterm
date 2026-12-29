@@ -1,11 +1,12 @@
 //! New/edit connection form model and validation.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anomaly_rune_ui::ConfirmState;
 use rune::TextEdit;
 
-use crate::known_hosts::HostKeyPolicy;
+use crate::known_hosts::{HostKeyCheckResult, HostKeyPolicy};
 use crate::transport::{SshAuth, SshTarget};
 
 use super::hosts::{AuthMethod, HostEntry, HostId, HostStatus, parse_jump_spec};
@@ -88,10 +89,17 @@ impl NewConnectionForm {
 
     pub fn from_host(h: &HostEntry) -> Self {
         let (jump_spec, jump_password) = match &h.jump {
-            Some(j) => (
-                format!("{}@{}:{}", j.username, j.host, j.port),
-                j.password.clone(),
-            ),
+            Some(j) => {
+                let host_part = if j.host.contains(':') && !j.host.starts_with('[') {
+                    format!("[{}]", j.host)
+                } else {
+                    j.host.clone()
+                };
+                (
+                    format!("{}@{}:{}", j.username, host_part, j.port),
+                    j.password.clone(),
+                )
+            }
             None => (String::new(), String::new()),
         };
         let mut f = Self {
@@ -101,6 +109,9 @@ impl NewConnectionForm {
             username: TextEdit::new(h.username.clone()),
             auth: h.auth,
             password: TextEdit::new(h.password.clone()),
+            save_to_keychain: !h.password.is_empty()
+                || !h.key_passphrase.is_empty()
+                || h.jump.as_ref().is_some_and(|j| !j.password.is_empty()),
             key_path: TextEdit::new(h.key_path.clone()),
             key_passphrase: TextEdit::new(h.key_passphrase.clone()),
             jump_spec: TextEdit::new(jump_spec),
@@ -229,6 +240,17 @@ impl NewConnectionForm {
             }
             AuthMethod::Agent => SshAuth::Agent,
         };
+        let host_key_policy = if self.accept_unknown_host {
+            HostKeyPolicy::Accept
+        } else {
+            HostKeyPolicy::Strict
+        };
+        let keepalive_secs = self.keepalive.then_some(30);
+        let proxy = if self.proxy.text.trim().is_empty() {
+            None
+        } else {
+            Some(self.proxy.text.trim().to_string())
+        };
         let jump = if self.jump_spec.text.trim().is_empty() {
             None
         } else {
@@ -237,8 +259,18 @@ impl NewConnectionForm {
                 username,
                 self.jump_password.text.as_str(),
             )?;
-            Some(Box::new(j.to_target()))
+            Some(Box::new(j.to_target(
+                host_key_policy,
+                proxy.as_deref(),
+                keepalive_secs,
+            )))
         };
+        let startup_command: String = self
+            .startup_command
+            .text
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .collect();
         Some(SshTarget {
             host: host.to_string(),
             port,
@@ -246,19 +278,11 @@ impl NewConnectionForm {
             auth,
             cols: cols as u32,
             rows: rows as u32,
-            keepalive_secs: self.keepalive.then_some(30),
+            keepalive_secs,
             interactive: true,
             jump,
-            host_key_policy: if self.accept_unknown_host {
-                HostKeyPolicy::Accept
-            } else {
-                HostKeyPolicy::Strict
-            },
-            proxy: if self.proxy.text.trim().is_empty() {
-                None
-            } else {
-                Some(self.proxy.text.trim().to_string())
-            },
+            host_key_policy,
+            proxy,
             port_forwards: if self.port_forward.text.trim().is_empty() {
                 Vec::new()
             } else {
@@ -270,8 +294,10 @@ impl NewConnectionForm {
                     .filter(|s| !s.is_empty())
                     .collect()
             },
-            startup_command: (!self.startup_command.text.trim().is_empty())
-                .then(|| self.startup_command.text.trim().to_string()),
+            startup_command: (!startup_command.trim().is_empty())
+                .then(|| startup_command.trim().to_string()),
+            known_hosts_path: None,
+            host_key_result: Arc::new(Mutex::new(None::<HostKeyCheckResult>)),
         })
     }
 

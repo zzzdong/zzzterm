@@ -1,6 +1,8 @@
 //! Host, folder and sidebar tree data types.
 
-use crate::known_hosts::HostKeyPolicy;
+use std::sync::{Arc, Mutex};
+
+use crate::known_hosts::{HostKeyCheckResult, HostKeyPolicy};
 use crate::transport::{SshAuth, SshTarget};
 
 pub type HostId = u64;
@@ -58,7 +60,14 @@ pub struct JumpHostConfig {
 }
 
 impl JumpHostConfig {
-    pub fn to_target(&self) -> SshTarget {
+    /// Builds a bastion target inheriting the parent's host-key policy, proxy and keepalive
+    /// so strict host key checking cannot be bypassed on the jump hop.
+    pub fn to_target(
+        &self,
+        host_key_policy: HostKeyPolicy,
+        proxy: Option<&str>,
+        keepalive_secs: Option<u64>,
+    ) -> SshTarget {
         SshTarget {
             host: self.host.clone(),
             port: self.port,
@@ -66,13 +75,15 @@ impl JumpHostConfig {
             auth: SshAuth::Password(self.password.clone()),
             cols: 100,
             rows: 30,
-            keepalive_secs: Some(30),
+            keepalive_secs,
             interactive: true,
             jump: None,
-            host_key_policy: HostKeyPolicy::default(),
-            proxy: None,
+            host_key_policy,
+            proxy: proxy.map(str::to_string),
             port_forwards: Vec::new(),
             startup_command: None,
+            known_hosts_path: None,
+            host_key_result: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -88,7 +99,13 @@ pub fn parse_jump_spec(spec: &str, default_user: &str, password: &str) -> Option
         Some((u, hp)) if !u.trim().is_empty() => (u.trim(), hp.trim()),
         _ => (default_user.trim(), s),
     };
-    if user.is_empty() || host_port.is_empty() {
+    if user.is_empty()
+        || host_port.is_empty()
+        || !user.chars().all(|c| !c.is_control() && !c.is_whitespace())
+        || !host_port
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace())
+    {
         return None;
     }
 
@@ -202,6 +219,22 @@ impl HostEntry {
             },
             AuthMethod::Agent => SshAuth::Agent,
         };
+        let host_key_policy = if self.accept_unknown_host {
+            HostKeyPolicy::Accept
+        } else {
+            HostKeyPolicy::Strict
+        };
+        let keepalive_secs = self.keepalive.then_some(30);
+        // A startup command is written as a single line to the remote PTY; embedded
+        // CR/LF would execute additional unintended commands.
+        let startup_command = {
+            let cmd: String = self
+                .startup_command
+                .chars()
+                .filter(|c| *c != '\r' && *c != '\n')
+                .collect();
+            (!cmd.trim().is_empty()).then(|| cmd.trim().to_string())
+        };
         SshTarget {
             host: self.host.clone(),
             port: self.port,
@@ -209,18 +242,17 @@ impl HostEntry {
             auth,
             cols: cols as u32,
             rows: rows as u32,
-            keepalive_secs: self.keepalive.then_some(30),
+            keepalive_secs,
             interactive: true,
-            jump: self.jump.as_ref().map(|j| Box::new(j.to_target())),
-            host_key_policy: if self.accept_unknown_host {
-                HostKeyPolicy::Accept
-            } else {
-                HostKeyPolicy::Strict
-            },
+            jump: self.jump.as_ref().map(|j| {
+                Box::new(j.to_target(host_key_policy, self.proxy.as_deref(), keepalive_secs))
+            }),
+            host_key_policy,
             proxy: self.proxy.clone(),
             port_forwards: self.port_forwards.clone(),
-            startup_command: (!self.startup_command.trim().is_empty())
-                .then(|| self.startup_command.trim().to_string()),
+            startup_command,
+            known_hosts_path: None,
+            host_key_result: Arc::new(Mutex::new(None::<HostKeyCheckResult>)),
         }
     }
 }
@@ -248,5 +280,40 @@ impl ZmodemState {
             self,
             Self::Offering | Self::Transferring { .. } | Self::Finishing
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_host_inherits_strict_policy_and_proxy() {
+        let host = HostEntry {
+            jump: Some(JumpHostConfig {
+                host: "bastion.example".into(),
+                port: 2222,
+                username: "ops".into(),
+                password: "pw".into(),
+            }),
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            accept_unknown_host: false,
+            keepalive: false,
+            startup_command: "echo a\r\necho b".into(),
+            ..HostEntry::default()
+        };
+        let target = host.to_target(80, 24);
+        assert_eq!(target.host_key_policy, HostKeyPolicy::Strict);
+        assert_eq!(target.startup_command.as_deref(), Some("echo aecho b"));
+        let jump = target.jump.as_deref().unwrap();
+        assert_eq!(jump.host_key_policy, HostKeyPolicy::Strict);
+        assert_eq!(jump.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(jump.keepalive_secs, None);
+    }
+
+    #[test]
+    fn jump_spec_rejects_control_characters() {
+        assert!(parse_jump_spec("user@host\r\nX: 1", "u", "").is_none());
+        assert!(parse_jump_spec("user@[::1]:2222", "u", "").is_some());
     }
 }

@@ -14,7 +14,11 @@ pub fn render_cpu_png<S: 'static>(
     path: impl AsRef<Path>,
 ) -> Result<(), String> {
     let (w, h) = size;
-    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("render size overflow: {w}x{h}"))?;
+    let mut px = vec![0u8; len];
     {
         let clear = rt.clear_color();
         let bufs = rt.paint_buffers_mut();

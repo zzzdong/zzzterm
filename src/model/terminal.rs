@@ -130,22 +130,20 @@ impl TermHandle {
             let w = waker.clone();
             *slot = Some(Box::new(move || w()));
         }
+        if let Some(shell) = &self.local_shell {
+            shell.set_waker(waker.clone());
+        }
     }
 
     /// Creates a TermHandle backed by a local shell process (no SSH connection).
     pub fn local_shell(
-        cols: u16,
-        lines: u16,
-        fg: Color,
-        bg: Color,
-        font_family: &str,
-        scrollback_lines: u32,
+        config: VtTermConfig,
+        shell_cmd: Option<&str>,
+        waker: Option<Waker>,
     ) -> Result<Self, String> {
-        let vt = VtTerm::new(
-            VtTermConfig::new(cols, lines, font_family, scrollback_lines, fg, bg),
-            |_| {},
-        );
-        let local_shell = LocalShell::spawn(cols, lines)?;
+        let local_shell = LocalShell::spawn(config.cols, config.lines, shell_cmd, waker)?;
+        let reply_handler = local_shell.reply_handler();
+        let vt = VtTerm::new(config, move |reply| reply_handler(reply));
         let mut me = Self {
             vt,
             session: None,
@@ -247,11 +245,16 @@ impl TermHandle {
                 }
             }
         }
-        // Local shell output.
+        // Local shell output and exit status.
         if let Some(shell) = &mut self.local_shell {
             for bytes in shell.drain_output() {
                 self.received_bytes += bytes.len() as u64;
                 self.vt.feed(&bytes);
+                changed = true;
+            }
+            if !shell.is_running() && *conn != ConnectionStatus::Disconnected {
+                *conn = ConnectionStatus::Disconnected;
+                self.disconnect_reason = Some("本地终端已退出".to_string());
                 changed = true;
             }
         }
@@ -283,6 +286,9 @@ impl TermHandle {
         self.vt.resize(cols, lines);
         if let Some(session) = &self.session {
             session.send_resize(cols as u32, lines as u32);
+        }
+        if let Some(shell) = &mut self.local_shell {
+            shell.resize(cols, lines);
         }
         self.refresh_snapshot();
     }
@@ -549,7 +555,7 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn valid_sftp_name(name: &str) -> bool {
+pub fn valid_sftp_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }
 

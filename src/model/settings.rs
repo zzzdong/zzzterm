@@ -154,6 +154,8 @@ pub struct SettingsState {
     pub zmodem_enabled: bool,
     pub sftp_concurrency: u32,
     pub overwrite_policy: OverwritePolicy,
+    // Local shell
+    pub local_shell_command: String,
 }
 
 impl Default for SettingsState {
@@ -192,6 +194,7 @@ impl Default for SettingsState {
             zmodem_enabled: true,
             sftp_concurrency: 3,
             overwrite_policy: OverwritePolicy::Ask,
+            local_shell_command: String::new(),
         }
     }
 }
@@ -226,6 +229,7 @@ impl SettingsState {
                 self.scrollback_edit = def.scrollback_edit.clone();
                 self.font_family_edit = def.font_family_edit.clone();
                 self.encoding_edit = def.encoding_edit.clone();
+                self.local_shell_command = def.local_shell_command.clone();
             }
             Section::Ssh => {
                 self.keepalive = def.keepalive;
@@ -290,7 +294,7 @@ impl SettingsState {
              cursor_blink={}\ncursor_shape_idx={}\nfont_size={}\nscrollback_lines={}\n\
              font_family={}\ncolor_scheme={}\nencoding={}\n\
              keepalive={}\nagent_forwarding={}\nstrict_host_key={}\nssh_config_path={}\n\
-             zmodem_enabled={}\nsftp_concurrency={}\noverwrite_policy={}\n",
+             zmodem_enabled={}\nsftp_concurrency={}\noverwrite_policy={}\nlocal_shell_command={}\n",
             self.theme.index(),
             theme::density_index(self.density),
             self.ui_scale,
@@ -305,16 +309,17 @@ impl SettingsState {
             self.cursor_shape_idx,
             self.font_size,
             self.scrollback_lines,
-            self.font_family,
+            crate::store::escape_field(&self.font_family),
             self.color_scheme.index(),
-            self.encoding,
+            crate::store::escape_field(&self.encoding),
             self.keepalive as u8,
             self.agent_forwarding as u8,
             self.strict_host_key as u8,
-            self.ssh_config_path,
+            crate::store::escape_field(&self.ssh_config_path),
             self.zmodem_enabled as u8,
             self.sftp_concurrency,
             self.overwrite_policy.index(),
+            crate::store::escape_field(&self.local_shell_command),
         );
         std::fs::write(path, body).map_err(|e| e.to_string())
     }
@@ -376,7 +381,7 @@ impl SettingsState {
                         }
                     }
                     "font_family" => {
-                        s.font_family = v.to_string();
+                        s.font_family = crate::store::unescape_field(v);
                     }
                     "color_scheme" => {
                         if let Ok(i) = v.parse::<usize>() {
@@ -384,14 +389,14 @@ impl SettingsState {
                         }
                     }
                     "encoding" => {
-                        s.encoding = v.to_string();
+                        s.encoding = crate::store::unescape_field(v);
                     }
                     "keepalive" => s.keepalive = v == "1",
                     "agent_forwarding" => s.agent_forwarding = v == "1",
                     "strict_host_key" => s.strict_host_key = v == "1",
                     "ssh_config_path" => {
-                        s.ssh_config_path = v.to_string();
-                        s.ssh_config_path_edit = TextEdit::new(v.to_string());
+                        s.ssh_config_path = crate::store::unescape_field(v);
+                        s.ssh_config_path_edit = TextEdit::new(s.ssh_config_path.clone());
                     }
                     "zmodem_enabled" => s.zmodem_enabled = v == "1",
                     "sftp_concurrency" => {
@@ -404,10 +409,43 @@ impl SettingsState {
                             s.overwrite_policy = OverwritePolicy::from_index(i);
                         }
                     }
+                    "local_shell_command" => {
+                        s.local_shell_command = crate::store::unescape_field(v);
+                    }
                     _ => {}
                 }
             }
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_settings_escape_newlines_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("zzzterm-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        SettingsState::set_config_dir_override(Some(dir.clone()));
+        let s = SettingsState {
+            local_shell_command: "pwsh.exe\n-noProfile".into(),
+            ssh_config_path: "/tmp/my\\config".into(),
+            ..SettingsState::default()
+        };
+        s.persist().unwrap();
+        let raw = std::fs::read_to_string(SettingsState::save_path().unwrap()).unwrap();
+        assert_eq!(
+            raw.lines()
+                .filter(|l| l.starts_with("local_shell_command="))
+                .count(),
+            1
+        );
+        let loaded = SettingsState::load();
+        assert_eq!(loaded.local_shell_command, s.local_shell_command);
+        assert_eq!(loaded.ssh_config_path, s.ssh_config_path);
+        SettingsState::set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

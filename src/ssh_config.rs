@@ -94,14 +94,14 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
-        let Some(raw_key) = parts.next() else {
-            continue;
+        let (raw_key, rest) = match line.find(|c: char| c.is_whitespace() || c == '=') {
+            Some(idx) => (&line[..idx], &line[idx..]),
+            None => (line, ""),
         };
-        let key = raw_key.trim().trim_end_matches('=').to_ascii_lowercase();
-        let value = parts
-            .next()
-            .unwrap_or("")
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = rest
+            .trim()
+            .trim_start_matches('=')
             .trim()
             .trim_matches('"')
             .trim()

@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use rune::{Key, KeyEvent, Mods};
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
-use zzzterm::model::{AppState, AuthMethod, ConnectionStatus, SettingsState};
+use zzzterm::model::{
+    AppState, AuthMethod, ConnectionStatus, FolderEntry, HostEntry, HostStatus, SettingsState,
+};
 use zzzterm::ui;
 
 /// Directory for rendered PNGs and element-tree snapshots.
@@ -128,12 +130,10 @@ impl SshdEnv {
         rt.frame(1.0 / 60.0);
     }
 
-    /// Builds a headless runtime with an isolated config directory.
+    /// Builds a headless runtime with an isolated config directory and test host fixtures.
     pub fn runtime(&self, config_name: &str) -> rune::Runtime<AppState> {
         isolate_config(config_name);
-        let mut rt = ui::build_headless_runtime((1280.0, 800.0));
-        rt.frame(1.0 / 60.0);
-        rt
+        headless_with_fixtures()
     }
 
     /// Resolves a remote binary across distros (Debian `sz`/`rz`, Arch `lrzsz-sz`/`lrzsz-rz`)
@@ -211,6 +211,103 @@ pub fn write_prng_file(path: impl AsRef<Path>, len: usize) {
 pub fn sparse_file(path: impl AsRef<Path>, len: u64) {
     let f = std::fs::File::create(path).unwrap();
     f.set_len(len).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test workspace fixtures (production startup begins with an empty workspace)
+// ---------------------------------------------------------------------------
+
+fn fixture_host(
+    id: u64,
+    name: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: AuthMethod,
+) -> HostEntry {
+    HostEntry {
+        id,
+        name: name.into(),
+        host: host.into(),
+        port,
+        username: username.into(),
+        auth,
+        password: String::new(),
+        key_path: String::new(),
+        key_passphrase: String::new(),
+        favorite: false,
+        recent: false,
+        status: HostStatus::Disconnected,
+        open_tab: None,
+        folder_id: None,
+        jump: None,
+        keepalive: true,
+        accept_unknown_host: true,
+        startup_command: String::new(),
+        last_used: 0,
+        proxy: None,
+        port_forwards: Vec::new(),
+    }
+}
+
+pub fn seed_fixtures(rt: &mut rune::Runtime<AppState>) {
+    rt.update(|s, _| {
+        s.main.hosts = vec![
+            fixture_host(
+                1,
+                "prod-web-01",
+                "10.0.12.21",
+                22,
+                "deploy",
+                AuthMethod::PrivateKey,
+            ),
+            fixture_host(2, "gpu-box", "192.168.1.80", 22, "user", AuthMethod::Agent),
+            fixture_host(
+                3,
+                "local-sshd (test)",
+                "127.0.0.1",
+                12222,
+                "user",
+                AuthMethod::PrivateKey,
+            ),
+            fixture_host(
+                4,
+                "staging-db",
+                "172.16.4.9",
+                22,
+                "root",
+                AuthMethod::Password,
+            ),
+        ];
+        s.main.hosts[0].favorite = true;
+        s.main.hosts[1].favorite = true;
+        s.main.hosts[2].recent = true;
+        s.main.hosts[3].recent = true;
+        s.main.folders = vec![
+            FolderEntry {
+                id: 1000,
+                name: "生产环境".into(),
+                parent_id: None,
+                expanded: true,
+            },
+            FolderEntry {
+                id: 1001,
+                name: "开发环境".into(),
+                parent_id: None,
+                expanded: true,
+            },
+        ];
+        s.next_host_id = 100;
+        s.main.next_folder_id = 1002;
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+pub fn headless_with_fixtures() -> rune::Runtime<AppState> {
+    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    rt.frame(1.0 / 60.0);
+    seed_fixtures(&mut rt);
+    rt
 }
 
 // ---------------------------------------------------------------------------

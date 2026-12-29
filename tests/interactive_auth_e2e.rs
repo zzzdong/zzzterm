@@ -44,6 +44,8 @@ fn interactive_password_and_encrypted_key_login_against_real_sshd() {
             proxy: None,
             port_forwards: Vec::new(),
             startup_command: None,
+            known_hosts_path: None,
+            host_key_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         spawn_connection_test(target, tx, std::sync::Arc::new(std::sync::Mutex::new(None)));

@@ -5,7 +5,6 @@
 use rune::{Key, KeyEvent, Mods, TextEdit, WheelEvent};
 use zzzterm::headless::{element_tree_lines, render_cpu_png};
 use zzzterm::model::{ConfirmAction, ConfirmDialog, ConnectionStatus};
-use zzzterm::ui;
 
 mod common;
 
@@ -14,7 +13,7 @@ use common::{ctrl_cmd, isolate_config, press_event as press, type_str};
 #[test]
 fn quick_connect_input_opens_ephemeral_tab() {
     isolate_config("usability-quick-connect");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.click("quick-connect-input");
     type_str(&mut rt, "alice@127.0.0.1:1");
@@ -46,7 +45,7 @@ fn quick_connect_input_opens_ephemeral_tab() {
 #[test]
 fn reconnect_banner_and_confirm_modal_ui() {
     isolate_config("usability-reconnect-confirm");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         let id = s.quick_connect("alice@127.0.0.1:1").unwrap();
@@ -99,7 +98,7 @@ fn reconnect_banner_and_confirm_modal_ui() {
 #[test]
 fn scrollbar_is_visible_and_click_jumps_to_top() {
     let dir = isolate_config("usability-scrollbar");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         let mut text = String::new();
@@ -139,7 +138,7 @@ fn scrollbar_is_visible_and_click_jumps_to_top() {
 #[test]
 fn settings_sections_expose_p1_options() {
     isolate_config("usability-settings-p1");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.click("top-menu-trigger-0");
     // Open settings via palette-independent API to keep the test focused on section content.
@@ -182,7 +181,7 @@ fn settings_sections_expose_p1_options() {
 #[test]
 fn folder_prompt_creates_folder_and_persists() {
     let dir = isolate_config("usability-folder-prompt");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
 
     rt.click("sidebar-new-folder");
@@ -237,7 +236,7 @@ fn folder_prompt_creates_folder_and_persists() {
 #[test]
 fn mouse_drag_selects_text_and_ctrl_shift_c_copies() {
     isolate_config("usability-mouse-select");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     rt.frame(1.0 / 60.0);
@@ -301,7 +300,7 @@ fn mouse_drag_selects_text_and_ctrl_shift_c_copies() {
 #[test]
 fn wheel_scrolls_scrollback_and_search_overlay_jumps() {
     let dir = isolate_config("usability-wheel-search");
-    let mut rt = ui::build_headless_runtime((1280.0, 800.0));
+    let mut rt = common::headless_with_fixtures();
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         let mut text = String::new();

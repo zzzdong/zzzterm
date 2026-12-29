@@ -111,6 +111,7 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
+        .h_full()
         .pl(16.0)
         .pr(4.0)
         .gap(10.0)
@@ -314,6 +315,34 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
             })
             .build(p);
 
+            // Local shell discovery dropdown (cached in AppState, refreshed on open_settings)
+            let discovered = &s.local_shells;
+            let mut shell_labels: Vec<&str> = vec!["系统默认"];
+            let mut shell_commands: Vec<String> = vec![String::new()];
+            for (label, cmd) in discovered {
+                shell_labels.push(label.as_str());
+                shell_commands.push(cmd.clone());
+            }
+            let selected_idx = if s.settings.local_shell_command.is_empty() {
+                0
+            } else {
+                shell_commands
+                    .iter()
+                    .position(|c| c == &s.settings.local_shell_command)
+                    .unwrap_or(0)
+            };
+            let shell_seg = Segmented::new(
+                "settings-local-shell-seg",
+                &shell_labels,
+                Some(selected_idx),
+            )
+            .on_pick(move |s: &mut AppState, idx, tx: &mut Tx| {
+                let cmd = shell_commands.get(idx).cloned().unwrap_or_default();
+                s.settings.local_shell_command = cmd;
+                tx.instant();
+            })
+            .build(p);
+
             SettingsSection::new("settings-terminal-card", "终端显示")
                 .row(
                     SettingsRow::new("row-font-family", "终端字体")
@@ -361,6 +390,12 @@ fn content(s: &AppState, p: Paint, pal: Palette, popups: &mut Vec<El>) -> El {
                     SettingsRow::new("row-cursor-style", "光标样式")
                         .description("Rune 网格当前为块状光标；样式偏好会被保存")
                         .control(cursor_seg)
+                        .build(p),
+                )
+                .row(
+                    SettingsRow::new("row-local-shell", "本地终端 Shell")
+                        .description("新建本地终端时使用的命令；留空为系统默认")
+                        .control(shell_seg)
                         .build(p),
                 )
                 .row(
@@ -624,6 +659,7 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
     let body_row = row()
         .key("settings-body-row")
         .w_full()
+        .h_full()
         .items_stretch()
         .child(nav_col)
         .child(
@@ -688,9 +724,16 @@ pub fn mount(s: &AppState, p: Paint, pal: Palette, layer: &mut Vec<El>) {
     ModalSheet::new("settings-sheet", panel)
         .bounds(ScrimBounds::Window)
         .click_outside(false)
-        .on_close(|s: &mut AppState| {
+        .on_close_tx(|s: &mut AppState, tx: &mut rune::Tx| {
+            if let Err(e) = s.settings.persist() {
+                s.toasts.push(
+                    anomaly_rune_ui::Toast::danger("设置保存失败").description(e),
+                    tx,
+                );
+            }
             s.settings_open = false;
             s.settings.reset_confirm.disarm();
+            tx.instant();
         })
         .mount(p, layer);
 

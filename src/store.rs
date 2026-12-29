@@ -20,9 +20,13 @@ pub fn set_config_dir_override(dir: Option<PathBuf>) {
     CONFIG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = dir);
 }
 
-/// Returns the user's home directory, preferring `HOME` on Unix and `USERPROFILE` on Windows.
+/// Returns the user's home directory, preferring `USERPROFILE` on Windows and `HOME` on Unix.
 pub fn home_dir() -> Option<PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
+    #[cfg(windows)]
+    let keys = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let keys = ["HOME", "USERPROFILE"];
+    for key in keys {
         if let Some(v) = std::env::var_os(key)
             && !v.is_empty()
         {
@@ -83,37 +87,63 @@ pub(crate) fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes or appends sensitive config data, enforcing owner-only permissions on Unix
-/// (both for newly created files and for pre-existing files with looser modes).
+/// Writes or appends sensitive config data atomically via a same-directory temp file,
+/// enforcing owner-only permissions on Unix and never following a symlink at `path`.
 pub(crate) fn write_private_file(
     path: &std::path::Path,
     contents: &[u8],
     append: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
-        ensure_private_dir(dir)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    ensure_private_dir(dir)?;
+
+    // Refuse to follow a symlink at the destination; rename replaces the link itself.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to write through symlink: {}", path.display()),
+        ));
     }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let tmp = dir.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true);
-    if append {
-        opts.append(true);
-    } else {
-        opts.truncate(true).write(true);
-    }
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        if append && let Ok(existing) = std::fs::read(path) {
+            file.write_all(&existing)?;
+        }
+        file.write_all(contents)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    file.write_all(contents)
+    result
 }
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Serializable snapshot of the user's saved hosts and folders.
 #[derive(Clone, Debug, Default)]
@@ -124,7 +154,7 @@ pub struct WorkspaceData {
     pub next_folder_id: u64,
 }
 
-fn escape_field(s: &str) -> String {
+pub(crate) fn escape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -138,7 +168,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> String {
+pub(crate) fn unescape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -242,10 +272,10 @@ pub fn load_workspace() -> Option<WorkspaceData> {
     }
     // Never hand out an id that collides with a loaded entry, even if the file was edited.
     if let Some(max_host) = data.hosts.iter().map(|h| h.id).max() {
-        data.next_host_id = data.next_host_id.max(max_host + 1);
+        data.next_host_id = data.next_host_id.max(max_host.saturating_add(1));
     }
     if let Some(max_folder) = data.folders.iter().map(|f| f.id).max() {
-        data.next_folder_id = data.next_folder_id.max(max_folder + 1);
+        data.next_folder_id = data.next_folder_id.max(max_folder.saturating_add(1));
     }
     if data.next_host_id == 0 {
         data.next_host_id = 100;

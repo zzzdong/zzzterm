@@ -173,6 +173,7 @@ enum OwnedEvent {
     FileCompleted,
     SessionCompleted,
     Aborted,
+    None,
 }
 
 impl Driver {
@@ -252,16 +253,92 @@ fn own_event(e: Event<'_>) -> OwnedEvent {
         Event::FileCompleted => OwnedEvent::FileCompleted,
         Event::SessionCompleted => OwnedEvent::SessionCompleted,
         Event::Aborted => OwnedEvent::Aborted,
-        _ => OwnedEvent::SessionCompleted,
+        _ => OwnedEvent::None,
     }
 }
 
 fn sanitize_file_name(raw: &str) -> String {
-    Path::new(raw)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty() && s != "." && s != "..")
-        .unwrap_or_else(|| "zmodem-download.bin".to_string())
+    let Some(name) = Path::new(raw).file_name().map(|s| s.to_string_lossy()) else {
+        return "zmodem-download.bin".to_string();
+    };
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let upper = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let legal = !trimmed.is_empty()
+        && !reserved
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed.chars().all(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        });
+    if legal {
+        trimmed.to_string()
+    } else {
+        "zmodem-download.bin".to_string()
+    }
+}
+
+/// Opens a fresh destination file, appending a numeric suffix if a file with the same
+/// name already exists in `download_dir` (never silently truncate an existing file).
+async fn create_distinct_file(
+    download_dir: &std::path::Path,
+    name: &str,
+) -> std::io::Result<(tokio::fs::File, PathBuf)> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zmodem-download");
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    for attempt in 0..100u32 {
+        let candidate = if attempt == 0 {
+            name.to_string()
+        } else {
+            format!("{stem} ({attempt}){ext}")
+        };
+        let dest = download_dir.join(&candidate);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .await
+        {
+            Ok(f) => return Ok((f, dest)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many conflicting download filenames",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,12 +574,16 @@ async fn run_engine(
                         anchor_time = Instant::now();
                         anchor_bytes = 0;
                         last_emit = Instant::now();
-                        let dest = download_dir.join(&clean);
-                        if let Some(parent) = dest.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
+                        if let Err(e) = tokio::fs::create_dir_all(&download_dir).await {
+                            fatal_err = Some(format!("mkdir {}: {e}", download_dir.display()));
+                            break;
                         }
-                        match tokio::fs::File::create(&dest).await {
-                            Ok(f) => {
+                        match create_distinct_file(&download_dir, &clean).await {
+                            Ok((f, dest)) => {
+                                cur_name = dest
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or(clean);
                                 rx_file = Some(f);
                                 rx_path = Some(dest);
                                 send_event(ZmTransportEvent::FileStarted {
@@ -512,7 +593,7 @@ async fn run_engine(
                                 });
                             }
                             Err(e) => {
-                                fatal_err = Some(format!("create {}: {e}", dest.display()));
+                                fatal_err = Some(format!("create {}: {e}", clean));
                                 break;
                             }
                         }
@@ -540,6 +621,7 @@ async fn run_engine(
                     }
                     OwnedEvent::SessionCompleted => session_completed = true,
                     OwnedEvent::Aborted => session_aborted = true,
+                    OwnedEvent::None => {}
                 },
                 OwnedAction::Idle => break,
             }
@@ -558,14 +640,26 @@ async fn run_engine(
                 session_completed = true;
                 break;
             }
-            // Only feed 'O' bytes (which `zmodem2` scans for in WaitOverAndOut); keep all
-            // other bytes (shell prompt, lrzsz summary) for the VT via `Finished`.
+            // Only feed consecutive 'O' runs (the `OO` terminator `zmodem2` scans for in
+            // WaitOverAndOut); preserve every other byte (including single 'O' in "OK")
+            // and any bytes the driver did not consume for the VT via `Finished`.
             let mut o_only = Vec::new();
-            for &byte in &in_buf {
-                if byte == b'O' {
-                    o_only.push(byte);
+            let mut i = 0;
+            while i < in_buf.len() {
+                if in_buf[i] == b'O' {
+                    let mut j = i;
+                    while j < in_buf.len() && in_buf[j] == b'O' {
+                        j += 1;
+                    }
+                    if j - i >= 2 {
+                        o_only.extend_from_slice(&in_buf[i..j]);
+                    } else {
+                        post_tail.extend_from_slice(&in_buf[i..j]);
+                    }
+                    i = j;
                 } else {
-                    post_tail.push(byte);
+                    post_tail.push(in_buf[i]);
+                    i += 1;
                 }
             }
             in_buf.clear();
@@ -573,7 +667,8 @@ async fn run_engine(
                 post_tail = strip_zfin_frames(&post_tail);
             }
             if !o_only.is_empty() {
-                let _ = driver.submit_wire(&o_only);
+                let consumed = driver.submit_wire(&o_only).unwrap_or(0);
+                post_tail.extend_from_slice(&o_only[consumed..]);
                 continue;
             }
         }
@@ -666,7 +761,8 @@ async fn run_engine(
         send_event(ZmTransportEvent::Cancelled);
     }
 
-    // Clean up partial file on unfinished receive.
+    // Clean up partial file on unfinished receive (close the handle first for Windows).
+    drop(rx_file.take());
     if !session_completed && let Some(path) = rx_path.take() {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -695,22 +791,36 @@ fn contains_zfin_header(bytes: &[u8]) -> bool {
     .any(|p| bytes.windows(p.len()).any(|w| w == *p))
 }
 
+/// Returns the length of a complete ZHEX ZFIN frame at the start of `rest`, if any.
+fn zhex_zfin_len(rest: &[u8]) -> Option<usize> {
+    let prefix = if rest.starts_with(b"**\x18B08") {
+        6
+    } else if rest.starts_with(b"*\x18B08") {
+        5
+    } else {
+        return None;
+    };
+    let payload = &rest[prefix..];
+    let hex_len = payload.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if !(4..=16).contains(&hex_len) {
+        return None;
+    }
+    let after = &payload[hex_len..];
+    if !(after.starts_with(b"\r\n") || after.starts_with(b"\r\x8a")) {
+        return None;
+    }
+    let terminator = 2;
+    Some(prefix + hex_len + terminator)
+}
+
 /// Drops stray retransmitted ZHEX ZFIN headers from bytes being returned to the VT.
 fn strip_zfin_frames(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &bytes[i..];
-        if rest.starts_with(b"**\x18B08") || rest.starts_with(b"*\x18B08") {
-            // ZHEX ZFIN header is 20 bytes total: 4 prefix + 12 hex + \r\n (or \r\x8a).
-            if rest.starts_with(b"**\x18B08") && rest.len() >= 20 {
-                i += 20;
-                continue;
-            }
-            if rest.starts_with(b"*\x18B08") && rest.len() >= 19 {
-                i += 19;
-                continue;
-            }
+        if let Some(len) = zhex_zfin_len(&bytes[i..]) {
+            i += len;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -751,5 +861,40 @@ mod tests {
         let mut combined = rest.to_vec();
         combined.extend_from_slice(&next);
         assert_eq!(&combined[6..], b"**\x18B00...");
+    }
+
+    #[test]
+    fn sanitize_file_name_rejects_reserved_and_illegal_names() {
+        assert_eq!(sanitize_file_name("report.txt"), "report.txt");
+        assert_eq!(sanitize_file_name("/tmp/NUL"), "zmodem-download.bin");
+        assert_eq!(sanitize_file_name("CON.txt"), "zmodem-download.bin");
+        assert_eq!(sanitize_file_name("a?b"), "zmodem-download.bin");
+        assert_eq!(sanitize_file_name("trailing..."), "trailing");
+    }
+
+    #[test]
+    fn strip_zfin_frames_preserves_shell_prompt() {
+        let frame = b"**\x18B08000000000000\r\n";
+        let mut data = frame.to_vec();
+        data.extend_from_slice(b"OK\r\n$ ");
+        assert_eq!(strip_zfin_frames(&data), b"OK\r\n$ ");
+        assert_eq!(
+            strip_zfin_frames(b"**\x18B08not-a-frame"),
+            b"**\x18B08not-a-frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_distinct_file_never_overwrites_existing() {
+        let dir = std::env::temp_dir().join(format!("zzzterm-zm-distinct-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (f, p) = create_distinct_file(&dir, "same.txt").await.unwrap();
+        drop(f);
+        let (f2, p2) = create_distinct_file(&dir, "same.txt").await.unwrap();
+        drop(f2);
+        assert_eq!(p.file_name().unwrap(), "same.txt");
+        assert_eq!(p2.file_name().unwrap(), "same (1).txt");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

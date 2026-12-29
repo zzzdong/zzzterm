@@ -2,6 +2,7 @@
 //! `renderable_content()` into Rune `GridRow`s for `El::grid`. No SSH awaits here.
 
 use std::cell::{Cell as StdCell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -129,8 +130,8 @@ pub struct VtTerm {
     sel_mode: SelectionMode,
     search_match_bg: Color,
     search_current_bg: Color,
-    search_highlights: Vec<SearchHit>,
-    search_current: Option<usize>,
+    /// Search highlights indexed by absolute grid line: `(col, width, is_current)`.
+    search_highlights: BTreeMap<i32, Vec<(u16, u16, bool)>>,
     /// Set to `true` whenever the VT contents or style may have changed.
     /// `snapshot()` returns the cached result until this is cleared.
     dirty: StdCell<bool>,
@@ -220,8 +221,7 @@ impl VtTerm {
             sel_mode: SelectionMode::Simple,
             search_match_bg: default_search_match_bg(),
             search_current_bg: default_search_current_bg(),
-            search_highlights: Vec::new(),
-            search_current: None,
+            search_highlights: BTreeMap::new(),
             dirty: StdCell::new(true),
             cached: RefCell::new(None),
         }
@@ -245,6 +245,7 @@ impl VtTerm {
             self.term
                 .grid_mut()
                 .update_history(scrollback_lines as usize);
+            self.clear_search_highlights();
             changed = true;
         }
         let style = Self::make_style(&font_family, font_size, cell_h);
@@ -475,7 +476,11 @@ impl VtTerm {
         if x > 223 || y > 223 {
             return Vec::new();
         }
-        let b = if release { 3 } else { button.min(223) };
+        let b = if release {
+            3 | (button & 0x1c)
+        } else {
+            button.min(223)
+        };
         vec![
             0x1b,
             b'[',
@@ -496,6 +501,9 @@ impl VtTerm {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        // Absolute grid line numbers may shift when output scrolls history; the caller
+        // recomputes highlights after output, so invalidate stale ones immediately.
+        self.clear_search_highlights();
         self.dirty.set(true);
     }
 
@@ -580,6 +588,9 @@ impl VtTerm {
         true
     }
 
+    /// Maximum number of search hits kept in memory/UI to bound memory and paint cost.
+    const MAX_SEARCH_HITS: usize = 2000;
+
     pub fn search(&self, query: &str) -> Vec<SearchHit> {
         let needle: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
         if needle.is_empty() {
@@ -591,45 +602,73 @@ impl VtTerm {
         let cols = self.cols as usize;
         let mut hits = Vec::new();
         for line in -history..lines {
-            let lowered: Vec<char> = (0..cols)
-                .map(|col| {
-                    let cell = &grid[Line(line)][Column(col)];
-                    let ch = if cell.flags.contains(Flags::HIDDEN) {
-                        ' '
-                    } else {
-                        cell.c
-                    };
-                    ch.to_lowercase().next().unwrap_or(' ')
-                })
-                .collect();
+            // Build logical (char, display width) cells, skipping wide-char spacers so
+            // CJK/emoji queries match consecutive characters and never match spacers.
+            let mut cells: Vec<(char, usize)> = Vec::with_capacity(cols);
             let mut col = 0usize;
-            while col + needle.len() <= cols {
-                if lowered[col..col + needle.len()] == needle[..] {
+            while col < cols {
+                let cell = &grid[Line(line)][Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    col += 1;
+                    continue;
+                }
+                let ch = if cell.flags.contains(Flags::HIDDEN) {
+                    ' '
+                } else {
+                    cell.c
+                };
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                cells.push((ch.to_lowercase().next().unwrap_or(' '), width));
+                col += width.clamp(1, 2);
+            }
+            let mut i = 0usize;
+            while i + needle.len() <= cells.len() {
+                if cells[i..i + needle.len()]
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .eq(needle.iter().copied())
+                {
+                    let start_col: usize = cells[..i].iter().map(|(_, w)| *w).sum();
+                    let width: usize = cells[i..i + needle.len()].iter().map(|(_, w)| *w).sum();
                     hits.push(SearchHit {
                         line,
-                        col: col as u16,
-                        len: needle.len() as u16,
+                        col: start_col.min(u16::MAX as usize) as u16,
+                        len: width.min(u16::MAX as usize) as u16,
                     });
+                    if hits.len() >= Self::MAX_SEARCH_HITS {
+                        return hits;
+                    }
+                    i += needle.len();
+                } else {
+                    i += 1;
                 }
-                col += 1;
             }
         }
         hits
     }
 
     pub fn set_search_highlights(&mut self, hits: &[SearchHit], current: Option<usize>) {
-        let changed = self.search_highlights != hits || self.search_current != current;
-        if changed {
-            self.search_highlights = hits.to_vec();
-            self.search_current = current;
+        let mut by_line = BTreeMap::new();
+        for (idx, hit) in hits.iter().enumerate() {
+            by_line.entry(hit.line).or_insert_with(Vec::new).push((
+                hit.col,
+                hit.len,
+                current == Some(idx),
+            ));
+        }
+        if self.search_highlights != by_line {
+            self.search_highlights = by_line;
             self.dirty.set(true);
         }
     }
 
     pub fn clear_search_highlights(&mut self) {
-        if !self.search_highlights.is_empty() || self.search_current.is_some() {
+        if !self.search_highlights.is_empty() {
             self.search_highlights.clear();
-            self.search_current = None;
             self.dirty.set(true);
         }
     }
@@ -641,6 +680,7 @@ impl VtTerm {
             self.term
                 .grid_mut()
                 .update_history(scrollback_lines as usize);
+            self.clear_search_highlights();
             self.dirty.set(true);
         }
     }
@@ -655,6 +695,7 @@ impl VtTerm {
         });
         self.cols = cols;
         self.lines = lines;
+        self.clear_search_highlights();
         self.dirty.set(true);
     }
 
@@ -792,6 +833,14 @@ impl VtTerm {
             resolved_bg[c] = bg;
             flags_per_col[c] = cell.flags;
             link_per_col[c] = link;
+            // A wide glyph spans two cells; carry its background/hyperlink onto the
+            // trailing spacer so ANSI background colors and OSC 8 links cover the whole glyph.
+            if cell.flags.contains(Flags::WIDE_CHAR) && c + 1 < cols {
+                resolved_fg[c + 1] = fg;
+                resolved_bg[c + 1] = bg;
+                flags_per_col[c + 1] = cell.flags;
+                link_per_col[c + 1] = link;
+            }
         }
 
         // Byte offsets of each column inside the narrow-cell string.
@@ -883,19 +932,18 @@ impl VtTerm {
         {
             row = row.fill(0, cols as u16, sel);
         }
-        for (idx, hit) in self.search_highlights.iter().enumerate() {
-            if hit.line != abs_line {
-                continue;
-            }
-            let start = (hit.col as usize).min(cols);
-            let end = (start + hit.len as usize).min(cols);
-            if end > start {
-                let color = if self.search_current == Some(idx) {
-                    self.search_current_bg
-                } else {
-                    self.search_match_bg
-                };
-                row = row.fill(start as u16, end as u16, color);
+        if let Some(hits) = self.search_highlights.get(&abs_line) {
+            for &(start_col, width, is_current) in hits {
+                let start = (start_col as usize).min(cols);
+                let end = (start + width as usize).min(cols);
+                if end > start {
+                    let color = if is_current {
+                        self.search_current_bg
+                    } else {
+                        self.search_match_bg
+                    };
+                    row = row.fill(start as u16, end as u16, color);
+                }
             }
         }
         (row, plain_trimmed)
@@ -936,18 +984,13 @@ fn resolve_color(color: VtColor, colors: &Colors, default_fg: Rgb, default_bg: R
     match color {
         VtColor::Spec(rgb) => rgb,
         VtColor::Indexed(i) => colors[i as usize].unwrap_or_else(|| palette_256(i)),
-        VtColor::Named(n) => match n {
-            NamedColor::Foreground | NamedColor::Cursor => colors[n].unwrap_or(default_fg),
-            NamedColor::Background => colors[n].unwrap_or(default_bg),
-            _ => {
-                let idx = n as usize;
-                if idx < 256 {
-                    colors[idx].unwrap_or_else(|| palette_256(idx as u8))
-                } else {
-                    default_fg
-                }
-            }
-        },
+        // `colors[n]` carries palette overrides for every named color (including dim
+        // and bright variants); fall back to the default fg/bg when unset.
+        VtColor::Named(n) => colors[n].unwrap_or(if n == NamedColor::Background {
+            default_bg
+        } else {
+            default_fg
+        }),
     }
 }
 
@@ -1050,6 +1093,16 @@ mod tests {
             "scrolled viewport should show the matched line: {:?}",
             snap.text_lines
         );
+    }
+
+    #[test]
+    fn search_matches_wide_cjk_characters() {
+        let mut term = make_test_term(20, 3, 50);
+        term.feed("中文测试\r\n".as_bytes());
+        let hits = term.search("中文");
+        assert_eq!(hits.len(), 1, "expected CJK match, got {hits:?}");
+        assert_eq!((hits[0].col, hits[0].len), (0, 4));
+        assert!(!term.search("文测").is_empty());
     }
 
     #[test]

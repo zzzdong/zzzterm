@@ -87,7 +87,7 @@ fn body(s: &AppState, p: Paint, pal: Palette) -> El {
     .invalid(f.errors.port.is_some())
     .build(p.k)
     .key("field-port");
-    let username = text_input(&f.username, "用户名", "root / deploy / alex", |s| {
+    let username = text_input(&f.username, "用户名", "root / deploy", |s| {
         &mut s.new_conn.as_mut().unwrap().username
     })
     .invalid(f.errors.username.is_some())

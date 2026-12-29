@@ -82,6 +82,10 @@ pub struct TransferState {
 }
 
 pub fn posix_join(dir: &str, name: &str) -> String {
+    // Never allow a remote-supplied entry name to traverse directories or inject NULs.
+    if !super::terminal::valid_sftp_name(name) || name.chars().any(char::is_control) {
+        return dir.to_string();
+    }
     if dir.is_empty() || dir == "/" {
         format!("/{name}")
     } else {
@@ -128,7 +132,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 pub(crate) fn transfer_eta(total: u64, transferred: u64, bps: f64) -> String {
-    if total == 0 || bps < 1.0 {
+    if total == 0 || !bps.is_finite() || bps < 1.0 {
         return "计算中…".to_string();
     }
     let remaining = total.saturating_sub(transferred) as f64 / bps;
